@@ -53,7 +53,15 @@ jobs:
             echo "$tag is already in main"
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
-            git merge --no-ff --no-edit -m "Merge upstream $tag" "$target"
+            if ! git merge --no-ff --no-commit "$target"; then
+              # Rebuild only the docs generator's outputs. A source conflict needs review.
+              indexes=(site/docs-index.sums site/public/llms-full.txt site/public/search/{en,ja,zh}.json)
+              [[ -n "$(git diff --name-only --diff-filter=U)" ]] || exit 1
+              git diff --quiet --diff-filter=U -- . "${indexes[@]/#/:!}" || exit 1
+              node site/docs-index.mjs
+              git add -- "${indexes[@]}"
+            fi
+            git commit -m "Merge upstream $tag"
             git bundle create "$RUNNER_TEMP/upstream-merge.bundle" HEAD "^$base"
             echo "updated=true" >> "$GITHUB_OUTPUT"
           fi
