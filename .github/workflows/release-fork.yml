@@ -122,7 +122,15 @@ jobs:
           id=$(plutil -extract CFBundleIdentifier raw magpie.app/Contents/Info.plist)
           test "$id" = "com.zhsama.magpie"
           ditto -c -k --keepParent magpie.app "magpie-darwin-arm64.zip"
-          hdiutil create -volname magpie -srcfolder magpie.app -ov -format UDZO "magpie-darwin-arm64.dmg"
+          # hdiutil underestimates the image size on hosted Intel Macs.
+          app_mb=$(du -sm magpie.app | cut -f1)
+          size="$((app_mb * 5 / 4 + 32))m"
+          # A hosted Mac can briefly keep its temporary image busy.
+          for attempt in 1 2 3; do
+            hdiutil create -volname magpie -srcfolder magpie.app -size "$size" -ov -format UDZO "magpie-darwin-arm64.dmg" && break
+            if (( attempt == 3 )); then exit 1; fi
+            sleep "$((attempt * 5))"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
