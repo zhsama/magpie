@@ -29,7 +29,7 @@ fi
 [ "$fail" = 0 ]
 
 CGO_ENABLED=0 go build -tags nogui ./...
-go vet ./internal/groupshare/ ./internal/daemon/ ./internal/autostart/
-go test -count=1 ./internal/groupshare/ ./internal/daemon/
+go vet -tags nogui ./internal/groupshare/ ./internal/daemon/ ./internal/autostart/
+go test -tags nogui -count=1 ./internal/groupshare/ ./internal/daemon/
 go test -tags nogui -count=1 -run TestDiscoveryDoesNotReportThisInstallation ./internal/gui/
 echo "fork-check: ok"
