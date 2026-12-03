@@ -170,6 +170,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "{cli,mac}"
           merge-multiple: true
 
       - name: Publish the release

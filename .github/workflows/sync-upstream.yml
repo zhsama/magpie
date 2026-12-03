@@ -1,6 +1,6 @@
 name: Sync upstream
 
-# Merges yetone/magpie's main into this fork's main, checks what the fork
+# Merges yetone/magpie's latest version tag into this fork's main, checks what the fork
 # keeps (.github/fork-check.sh), pushes, and releases the fork at upstream's
 # latest version when it isn't out yet (release-fork.yml, in this run: its
 # failure fails the run, and a second sync waits for it). When the merge or
@@ -8,13 +8,12 @@ name: Sync upstream
 
 on:
   schedule:
-    # daily, 09:17 JST: off the hour, when GitHub drops fewer scheduled runs
-    - cron: "17 0 * * *"
+    # Monday at 09:17 in Japan.
+    - cron: "17 0 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
   group: sync-upstream
@@ -24,23 +23,11 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.release.outputs.sha }}
+      updated: ${{ steps.merge.outputs.updated }}
+      sha: ${{ steps.merge.outputs.sha }}
       version: ${{ steps.release.outputs.version }}
       release: ${{ steps.release.outputs.release }}
     steps:
-      # GITHUB_TOKEN may not push a commit that changes .github/workflows,
-      # and upstream's main changes them often
-      - name: Check the push token
-        env:
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: |
-          if [ -z "$SYNC_TOKEN" ]; then
-            echo "::error::Set the SYNC_TOKEN secret: a fine-grained token for this repository with Contents and Workflows read and write."
-            exit 1
-          fi
-
-      # the token that may push stays out of .git/config while upstream's
-      # code runs in the check: only the Push step has it
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -52,24 +39,25 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/yetone/magpie.git
-          # upstream tags its commits on main: the newest tag before the
-          # fetch is on what the fetch brings
-          ver=$(git ls-remote --tags --refs upstream 'v*' \
+          tag=$(git ls-remote --tags --refs upstream 'v*' \
             | awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {print $3}' \
             | sort -V | tail -1)
-          ver="${ver#v}"
-          [ -n "$ver" ]
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          git fetch --no-tags upstream main
+          [[ -n "$tag" ]]
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags upstream "refs/tags/$tag"
+          target=$(git rev-parse 'FETCH_HEAD^{commit}')
+          base=$(git rev-parse HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "main is current"
+          if git merge-base --is-ancestor "$target" HEAD; then
+            echo "$tag is already in main"
             echo "updated=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          else
+            git merge --no-ff --no-edit -m "Merge upstream $tag" "$target"
+            git bundle create "$RUNNER_TEMP/upstream-merge.bundle" HEAD "^$base"
+            echo "updated=true" >> "$GITHUB_OUTPUT"
           fi
-          git merge --no-edit -m "merge upstream main" upstream/main
-          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         if: steps.merge.outputs.updated == 'true'
@@ -81,11 +69,107 @@ jobs:
         if: steps.merge.outputs.updated == 'true'
         run: .github/fork-check.sh
 
-      - name: Push
+      - uses: actions/upload-artifact@v4
         if: steps.merge.outputs.updated == 'true'
+        with:
+          name: upstream-merge
+          path: ${{ runner.temp }}/upstream-merge.bundle
+          retention-days: 1
+          if-no-files-found: error
+
+      # also when main was current: a release that failed before goes again
+      - name: Is upstream's version out here?
+        id: release
         env:
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: git push "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if out=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
+            echo "v$VERSION is out already"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif grep -q 'release not found' <<<"$out"; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+
+      - name: Say what to do
+        if: failure() && (steps.merge.outcome == 'failure' || steps.check.outcome == 'failure')
+        env:
+          MERGE: ${{ steps.merge.outcome }}
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          {
+            echo "### Nothing was pushed"
+            echo
+            conflicts=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
+            if [ -n "$conflicts" ]; then
+              echo "Merging upstream v$VERSION conflicts in:"
+              echo
+              echo "$conflicts" | sed 's/^/- `/; s/$/`/'
+            elif [ "$MERGE" = failure ]; then
+              echo "The Merge upstream step failed before merging: see its log."
+            else
+              echo "The merge went in, but .github/fork-check.sh failed: see its step."
+            fi
+            echo
+            echo "Merge it in your clone, keeping the fork's changes, and run the sync again to release it:"
+            echo
+            echo '```sh'
+            echo 'git switch main && git pull'
+            if [ -n "$VERSION" ]; then
+              echo "git fetch --no-tags upstream refs/tags/v$VERSION"
+              echo "git merge --no-ff --no-commit -m 'Merge upstream v$VERSION' FETCH_HEAD"
+            else
+              echo '# Check the failing fetch in the run log before retrying.'
+            fi
+            echo '# resolve and git add, then'
+            echo '.github/fork-check.sh && git commit --no-edit && git push'
+            echo "gh workflow run sync-upstream.yml --repo $GITHUB_REPOSITORY"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  push:
+    needs: sync
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      # Keep the repository's write key off the runner that executes upstream code.
+      - uses: actions/checkout@v4
+        if: needs.sync.outputs.updated == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        if: needs.sync.outputs.updated == 'true'
+        with:
+          name: upstream-merge
+          path: ${{ runner.temp }}
+
+      - name: Push the verified merge
+        if: needs.sync.outputs.updated == 'true'
+        env:
+          EXPECTED_SHA: ${{ needs.sync.outputs.sha }}
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "$RUNNER_TEMP/upstream-merge.bundle" HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED_SHA"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/github_known_hosts"
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/github_known_hosts"
+          eval "$(ssh-agent -s)" >/dev/null
+          trap 'ssh-agent -k >/dev/null' EXIT
+          ssh-add -q - <<< "$SYNC_DEPLOY_KEY"
+          unset SYNC_DEPLOY_KEY
+          git push --no-follow-tags "git@github.com:${GITHUB_REPOSITORY}.git" "$EXPECTED_SHA:refs/heads/main"
 
       # GitHub keeps a workflow on or off by its file: one upstream adds or
       # renames comes in on, and would run here
@@ -106,58 +190,8 @@ jobs:
                 fi
               done
 
-      # also when main was current: a release that failed before goes again
-      - name: Is upstream's version out here?
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.merge.outputs.version }}
-        run: |
-          set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if out=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
-            echo "v$VERSION is out already"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          elif grep -q 'release not found' <<<"$out"; then
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "$out" >&2
-            exit 1
-          fi
-
-      - name: Say what to do
-        if: failure() && (steps.merge.outcome == 'failure' || steps.check.outcome == 'failure')
-        env:
-          MERGE: ${{ steps.merge.outcome }}
-        run: |
-          {
-            echo "### Nothing was pushed"
-            echo
-            conflicts=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
-            if [ -n "$conflicts" ]; then
-              echo "Merging upstream/main conflicts in:"
-              echo
-              echo "$conflicts" | sed 's/^/- `/; s/$/`/'
-            elif [ "$MERGE" = failure ]; then
-              echo "The Merge upstream step failed before merging: see its log."
-            else
-              echo "The merge went in, but .github/fork-check.sh failed: see its step."
-            fi
-            echo
-            echo "Merge it in your clone, keeping the fork's changes, and run the sync again to release it:"
-            echo
-            echo '```sh'
-            echo 'git switch main && git pull'
-            echo 'git fetch --no-tags upstream && git merge --no-commit -m "merge upstream main" upstream/main'
-            echo '# resolve and git add, then'
-            echo '.github/fork-check.sh && git commit --no-edit && git push'
-            echo "gh workflow run sync-upstream.yml --repo $GITHUB_REPOSITORY"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
   release:
-    needs: sync
+    needs: [sync, push]
     if: needs.sync.outputs.release == 'true'
     permissions:
       contents: write
