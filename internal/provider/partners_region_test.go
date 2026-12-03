@@ -40,8 +40,8 @@ func TestPartnerStartsAtTheUsersRegion(t *testing.T) {
 		return p
 	}
 	type want struct{ chat, anthropic, keys, site, siteHost, catalog string }
-	cn := want{"https://api.kimi.com/coding/v1", "https://api.kimi.com/coding", "https://usemagpie.ai/go/kimi/keys/cn", "https://usemagpie.ai/go/kimi/site/cn", "www.kimi.com", "kimi-code-plan-cn"}
-	global := want{"https://api.kimi.ai/coding/v1", "https://api.kimi.ai/coding", "https://usemagpie.ai/go/kimi/keys/global", "https://usemagpie.ai/go/kimi/site/global", "www.kimi.ai", "kimi-code-plan-global"}
+	cn := want{"https://api.kimi.com/coding/v1", "https://api.kimi.com/coding", "https://www.kimi.com", "https://www.kimi.com", "www.kimi.com", "kimi-code-plan-cn"}
+	global := want{"https://api.kimi.ai/coding/v1", "https://api.kimi.ai/coding", "https://www.kimi.ai", "https://www.kimi.ai", "www.kimi.ai", "kimi-code-plan-global"}
 	for _, c := range []struct {
 		name  string
 		where int

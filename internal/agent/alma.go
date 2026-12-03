@@ -286,10 +286,12 @@ var almaSeen struct {
 }
 
 // almaMagpie is magpie's provider among Alma's: the one named magpie, or
-// an OpenAI-shaped one at the gateway. Nil if there is none.
+// an OpenAI-shaped one at the gateway. Nil if there is none. One named
+// magpie at another machine's address is the user's own, a magpie on a
+// server say (Alex on Discord), and never this magpie's.
 func almaMagpie(ps []almaProvider) *almaProvider {
 	for i := range ps {
-		if ps[i].Name == magpieID && (ps[i].Type == "openai" || ps[i].Type == "custom") {
+		if ps[i].Name == magpieID && (ps[i].Type == "openai" || ps[i].Type == "custom") && !onAnotherMachine(ps[i].BaseURL) {
 			return &ps[i]
 		}
 	}
@@ -833,10 +835,16 @@ var almaOS = runtime.GOOS
 
 func alma() *Agent {
 	dir := almaDir(almaOS)
-	return &Agent{
+	a := &Agent{
 		ID: "alma", Name: "Alma", Icon: "alma",
 		UA:  []string{"alma"},
 		Dir: dir, Path: almaAPI,
+		Unwire: func() error {
+			if prefixed(almaGet()) {
+				return nil
+			}
+			return almaSet("")
+		},
 		Check: func() string {
 			s, err := almaSettingsSeen()
 			if err != nil {
@@ -901,4 +909,18 @@ func alma() *Agent {
 			},
 		}},
 	}
+	// A provider the user set up in Alma can be used directly as before.
+	// Its presence alone joins Alma only after magpie has connected it.
+	a.Joined = func() bool {
+		if !a.setUp() || stashShared()[almaTakeOut] != "" {
+			return false
+		}
+		ps, err := almaProvidersSeen()
+		if err != nil {
+			return false
+		}
+		p := almaMagpie(ps)
+		return p != nil && p.Enabled
+	}
+	return a
 }

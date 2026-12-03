@@ -5,13 +5,9 @@
 #
 #   - the macOS ids are the fork's own, never upstream's (new upstream code
 #     and tests bring them back)
-#   - no daily PostHog count: internal/stats is a stub and no key is linked
-#     (new upstream code calls what the stub dropped)
+#   - no vendor analytics keys, upload paths or automatic reporting code
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-
-# as the terminal binaries are built, and so it runs on a bare Linux runner
-export CGO_ENABLED=0
 
 # git grep, but an error fails rather than reading as no match
 found() {
@@ -26,13 +22,14 @@ if found 'com\.yetone\.magpie' -- '*.go' 'build/' 'internal/' ':!internal/update
 	echo "fork-check: upstream's bundle ids are back, use com.zhsama.magpie" >&2
 	fail=1
 fi
-if found 'phc_' -- '*.go' 'internal/'; then
-	echo "fork-check: a PostHog key is in the app" >&2
+if found -E 'phc_[[:alnum:]]{20,}|[.]i[.]posthog[.]com|/api/(plugins|groups)/report|partner-counts[.]json' -- '*.go' 'internal/gui/assets/' 'site/*.js' 'site/public/*.js' ':!*_test.go' ':!site/public/docs/**' ':!site/public/search/**'; then
+	echo "fork-check: vendor usage reporting is back" >&2
 	fail=1
 fi
 [ "$fail" = 0 ]
 
-go build -tags nogui ./...
-go vet ./internal/stats/ ./internal/daemon/ ./internal/autostart/
-go test -count=1 ./internal/stats/ ./internal/daemon/
+CGO_ENABLED=0 go build -tags nogui ./...
+go vet ./internal/groupshare/ ./internal/daemon/ ./internal/autostart/
+go test -count=1 ./internal/groupshare/ ./internal/daemon/
+go test -tags nogui -count=1 -run TestDiscoveryDoesNotReportThisInstallation ./internal/gui/
 echo "fork-check: ok"

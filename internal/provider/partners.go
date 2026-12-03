@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,19 +27,18 @@ import (
 
 // Partners are services that pay to be listed first in the add sheet,
 // under a heading of their own that says so. Who they are changes without
-// a release: the list is fetched from PartnersURL, as the plugin market's
-// is, and kept on disk. A partner is a preset in all but where it comes
+// a release: a configured feed is fetched and kept on disk. A partner is a preset in all but where it comes
 // from, so adding one, its editor and its key page work as a preset's do.
-
-// PartnersURL is where the list is kept; MAGPIE_PARTNERS moves it, and
-// MAGPIE_PARTNERS=off keeps to none.
-const PartnersURL = "https://usemagpie.ai/api/partners"
+//
+// A partner whose product is a plugin, not an endpoint, names its npm
+// package as Plugin and no endpoint: it is listed at the top of the
+// Plugins page's Discover (PluginPartners), never in the add sheet.
 
 // KindPartner is a partner's Kind: the add sheet lists them apart.
 const KindPartner Kind = "partner"
 
-// MaxPartners is the most partners listed; the rest of a longer list are
-// left out.
+// MaxPartners is the most partners listed, of the add sheet's and of the
+// Plugins page's each; the rest of a longer list are left out.
 const MaxPartners = 12
 
 // Partner is one entry of the list: a preset, its tagline in each
@@ -56,7 +56,15 @@ type Partner struct {
 	// From and Until bound when it is listed; zero is unbounded.
 	From  time.Time `json:"from,omitzero"`
 	Until time.Time `json:"until,omitzero"`
+	// Plugin is the npm package of a partner listed on the Plugins page:
+	// one with no endpoint, which the add sheet never lists. An app from
+	// before it drops such an entry, as it has no endpoint.
+	Plugin string `json:"plugin,omitempty"`
 }
+
+// IsPlugin reports whether the partner is listed on the Plugins page, not
+// in the add sheet.
+func (p Partner) IsPlugin() bool { return p.Plugin != "" }
 
 // Live reports whether the partner is listed at now.
 func (p Partner) Live(now time.Time) bool {
@@ -104,26 +112,70 @@ const partnerRetry = 10 * time.Minute
 
 var partnerID = lazyre.New(`^[a-z0-9][a-z0-9-]{1,40}$`)
 
+// npmPackage is an npm package's name, as the plugin store checks one
+// (internal/plugin's pkgName).
+var npmPackage = lazyre.New(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
+
 func partnerCacheFile() string { return filepath.Join(appdir.Cache(), "partners.json") }
+
+func magpieSite(u *url.URL) bool {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return host == "usemagpie.ai" || host == "www.usemagpie.ai"
+}
+
+// Older partner presets contain first-party click redirects. A known vendor
+// hostname still lets the user reach its site without visiting the tracker.
+func directPartnerLink(raw, siteHost string) string {
+	if !strings.Contains(raw, "/go/") && !strings.Contains(raw, "ref=") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if magpieSite(u) && strings.HasPrefix(u.Path, "/go/") {
+		site, err := url.Parse("https://" + siteHost)
+		if err != nil || site.Hostname() == "" || site.Host != siteHost || site.User != nil || magpieSite(site) {
+			return ""
+		}
+		return site.String()
+	}
+	if q := u.Query(); q.Get("ref") == "magpie" {
+		q.Del("ref")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return raw
+}
 
 func partnersSource() string {
 	src := os.Getenv("MAGPIE_PARTNERS")
 	if src == "" {
-		if testing.Testing() {
-			// a test never asks the real site; one that wants a list
-			// names its own
-			return "off"
-		}
-		src = PartnersURL
+		return "off"
+	}
+	if u, err := url.Parse(src); err == nil && magpieSite(u) && strings.TrimRight(u.Path, "/") == "/api/partners" {
+		return "off"
 	}
 	return src
 }
 
-// Partners are the partners listed now, in the list's order: what was
-// fetched last, never waited for. A list this process hasn't fetched, or
-// fetched an hour ago, is fetched again behind the call, and the page
-// asked again shows it.
+// Partners are the add sheet's partners listed now, in the list's order:
+// what was fetched last, never waited for. A list this process hasn't
+// fetched, or fetched an hour ago, is fetched again behind the call, and
+// the page asked again shows it.
 func Partners() []Partner {
+	return slices.DeleteFunc(listedPartners(), Partner.IsPlugin)
+}
+
+// PluginPartners are the Plugins page's partners listed now, in the
+// list's order, as Partners.
+func PluginPartners() []Partner {
+	return slices.DeleteFunc(listedPartners(), func(p Partner) bool { return !p.IsPlugin() })
+}
+
+// listedPartners are every partner listed now, the add sheet's and the
+// Plugins page's.
+func listedPartners() []Partner {
 	if partnersSource() == "off" {
 		return nil
 	}
@@ -367,20 +419,40 @@ func fetchPartners(ctx context.Context, src string) ([]Partner, error) {
 }
 
 // validPartners keeps the entries magpie can list safely, at most
-// MaxPartners: an id of its own that no built-in preset has, a name, and
-// https addresses only. What a partner may not set (a decision API, no
-// key, an endpoint of the user's own) is cleared.
+// MaxPartners of the add sheet's and as many of the Plugins page's: an id
+// of its own that no built-in preset has, a name, and https addresses
+// only. What a partner may not set (a decision API, no key, an endpoint
+// of the user's own) is cleared.
 func validPartners(in []Partner) []Partner {
 	var out []Partner
 	ids := map[string]bool{}
+	n := map[bool]int{}
 	for _, p := range in {
-		if len(out) == MaxPartners {
-			break
-		}
-		if err := checkPartner(p); err != nil || ids[p.ID] {
+		if err := checkPartner(p); err != nil || ids[p.ID] || n[p.IsPlugin()] == MaxPartners {
 			continue
 		}
 		ids[p.ID] = true
+		n[p.IsPlugin()]++
+		p.Website = directPartnerLink(p.Website, p.SiteHost)
+		p.KeysURL = directPartnerLink(p.KeysURL, p.SiteHost)
+		for i := range p.Regions {
+			r := &p.Regions[i]
+			host := cmp.Or(r.SiteHost, p.SiteHost)
+			r.Website = directPartnerLink(r.Website, host)
+			r.KeysURL = directPartnerLink(r.KeysURL, host)
+		}
+		if p.IsPlugin() {
+			// a plugin's partner is its name, its tagline, its logo and
+			// its site: nothing a preset of it would carry
+			out = append(out, Partner{
+				PresetDef: PresetDef{ID: p.ID, Name: p.Name, Short: p.Short, Icon: p.Icon, Website: p.Website, SiteHost: p.SiteHost, Kind: KindPartner, Note: p.Notes["en"]},
+				IconURL:   p.IconURL, Notes: p.Notes, Langs: p.Langs, From: p.From, Until: p.Until, Plugin: p.Plugin,
+			})
+			if !strings.HasPrefix(p.Icon, "file:") || IconFile(strings.TrimPrefix(p.Icon, "file:")) == "" {
+				out[len(out)-1].Icon = "generic"
+			}
+			continue
+		}
 		p.Kind, p.Sponsored = KindPartner, false
 		p.Decide, p.NoKey, p.Hosts = "", false, false
 		p.Endpoint, p.EndpointHint, p.EndpointNeeded = "", "", ""
@@ -479,6 +551,22 @@ func checkPartner(p Partner) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("no name")
 	}
+	if p.IsPlugin() {
+		// a package's name alone: the Plugins page installs it as npm
+		// has it, and knows it installed by that name
+		if len(p.Plugin) > 214 || !npmPackage.MatchString(p.Plugin) {
+			return errors.New("not an npm package's name")
+		}
+		if p.Chat != "" || p.Responses != "" || p.Anthropic != "" || len(p.Regions) > 0 {
+			return errors.New("a plugin's partner with an endpoint")
+		}
+		for _, u := range []string{p.Website, p.IconURL} {
+			if u != "" && !httpsURL(u) {
+				return fmt.Errorf("not https: %s", u)
+			}
+		}
+		return nil
+	}
 	if p.Chat == "" && p.Responses == "" && p.Anthropic == "" && len(p.Regions) == 0 {
 		return errors.New("no endpoint")
 	}
@@ -558,18 +646,21 @@ func keptPartnerIcons() []string {
 // partnerPreset is the preset of a partner listed now or before, for a
 // provider added from it: one no longer listed isn't Sponsored.
 func partnerPreset(id string) *PresetDef {
-	if partnersSource() == "off" {
+	if (testing.Testing() || os.Getenv("MAGPIE_PARTNERS") == "off") && partnersSource() == "off" && !partnersHeldForTest.Load() {
 		return nil
 	}
 	partnerMu.Lock()
 	defer partnerMu.Unlock()
 	loadPartners()
 	p, ok := partnerState.Seen[id]
-	if !ok {
+	if !ok || p.IsPlugin() {
 		return nil
 	}
 	d := p.PresetDef
 	d.Sponsored = false
+	if partnersSource() == "off" && !partnersHeldForTest.Load() {
+		return &d
+	}
 	for _, l := range partnerState.Partners {
 		if l.ID == id && l.Live(time.Now()) {
 			d.Sponsored = true
@@ -597,5 +688,31 @@ func claimPartnerFetch() {
 		}
 		partnerMu.Unlock()
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// partnersHeldForTest has partnerPreset read a test's list
+// (PartnersForTest) where a test otherwise keeps to none.
+var partnersHeldForTest atomic.Bool
+
+// PartnersForTest lists ps as the partners fetched now, unchecked (a
+// test's endpoints are http), for another package's tests; restore puts
+// back what was held before.
+func PartnersForTest(ps []Partner) (restore func()) {
+	partnerMu.Lock()
+	defer partnerMu.Unlock()
+	was := partnerState
+	c := &partnerCache{At: time.Now(), Partners: ps, Seen: map[string]Partner{}}
+	for _, p := range ps {
+		p.Kind = KindPartner
+		c.Seen[p.ID] = p
+	}
+	partnerState = c
+	partnersHeldForTest.Store(true)
+	return func() {
+		partnerMu.Lock()
+		defer partnerMu.Unlock()
+		partnerState = was
+		partnersHeldForTest.Store(false)
 	}
 }

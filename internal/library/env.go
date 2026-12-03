@@ -11,9 +11,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 )
@@ -26,6 +26,8 @@ import (
 //	             that will be applied to every session")
 //	Codex        <codex home>/config.toml    [shell_environment_policy.set] NAME = "value" (its config docs:
 //	             "set" is the variables forced into the environment of every command it runs)
+//	Pi           <agent dir>/extensions/magpie-env.ts  an extension magpie writes that sets them in
+//	             process.env as Pi starts: Pi has no setting for them (env_pi.go)
 //
 // What magpie wrote is recorded name and value (Applied.Env). A variable
 // the file already has is the user's: another value is never written over
@@ -47,7 +49,7 @@ type EnvEntry struct {
 }
 
 // envAgents are the agents magpie can give variables to.
-var envAgents = []string{"claude", "codex"}
+var envAgents = []string{"claude", "codex", "pi"}
 
 const (
 	maxEnvName  = 128
@@ -65,7 +67,7 @@ func (e *EnvVar) check() error {
 	}
 	for _, a := range e.Agents {
 		if !slices.Contains(envAgents, a) {
-			return fmt.Errorf("magpie gives variables to Claude Code and Codex, not %s", a)
+			return fmt.Errorf("magpie gives variables to Claude Code, Codex and Pi, not %s", a)
 		}
 	}
 	return nil
@@ -90,8 +92,20 @@ func envFile(t *Target) (string, string) {
 		return "", fmt.Sprintf("magpie gives variables only to agents on this computer, not yet to %s in WSL", t.Agent.Name)
 	case t.Agent.ID == "claude":
 		return filepath.Join(claudeDir(), "settings.json"), ""
+	case t.Agent.ID == "pi":
+		if t.Agent.Dir == "" {
+			return "", fmt.Sprintf("magpie doesn't know where %s keeps its settings", t.Agent.Name)
+		}
+		return piEnvPath(t.Agent.Dir), ""
 	}
 	return filepath.Join(codexDir(), "config.toml"), ""
+}
+
+// GivesEnv is whether magpie can give a an environment variable (envFile),
+// for its row menu on the Agents page to offer one.
+func GivesEnv(a *agent.Agent) bool {
+	f, _ := envFile(&Target{Agent: a})
+	return f != ""
 }
 
 // the table Codex's variables are in
@@ -100,6 +114,9 @@ const codexEnvTable = "shell_environment_policy"
 // readEnv is the variables path holds, in the setting this agent keeps
 // them in. A file that can't be read as that is an error, never "none".
 func readEnv(id, path string) (map[string]string, error) {
+	if id == "pi" {
+		return readPiEnv(path)
+	}
 	out := map[string]string{}
 	if id == "claude" {
 		doc, err := readHooksFile(path)
@@ -124,7 +141,7 @@ func readEnv(id, path string) (map[string]string, error) {
 		return nil, err
 	}
 	var doc map[string]any
-	if err := toml.Unmarshal(edit.TrimBOM(raw), &doc); err != nil {
+	if err := edit.UnmarshalTOML(raw, &doc); err != nil {
 		return nil, fmt.Errorf("%s isn't TOML magpie can read: it is left as it is", path)
 	}
 	pol, ok := doc[codexEnvTable]
@@ -159,7 +176,7 @@ func codexHasSet(path string) bool {
 	var doc struct {
 		Policy map[string]any `toml:"shell_environment_policy"`
 	}
-	if toml.Unmarshal(edit.TrimBOM(raw), &doc) != nil {
+	if edit.UnmarshalTOML(raw, &doc) != nil {
 		return false
 	}
 	_, ok := doc.Policy["set"]
@@ -169,6 +186,9 @@ func codexHasSet(path string) bool {
 // writeEnv sets and takes out variables where the agent keeps them,
 // leaving the rest of the file as it is.
 func writeEnv(id, path string, set map[string]string, del []string) error {
+	if id == "pi" {
+		return writePiEnv(path, set, del)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

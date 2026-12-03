@@ -184,7 +184,7 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS
           notes=$(printf '%s\n' \
-            "Fork of yetone/magpie at $VERSION, with the daily PostHog count removed. Built as $BUILD." \
+            "Fork of yetone/magpie at $VERSION, without Magpie usage reporting or a tracking ID. Built as $BUILD." \
             "The macOS app is unsigned and arm64 only." \
             "Server image: $IMAGE:${VERSION#v} (linux/amd64).")
           gh release create "$VERSION" --target "$SHA" --title "magpie $VERSION" --notes "$notes" ./*

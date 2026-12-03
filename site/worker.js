@@ -17,13 +17,14 @@
 //                          Both take ?lang=zh for the notes in Chinese, where a
 //                          release has them (below its <!-- lang:zh --> marker);
 //                          any other lang, or none, is the English alone.
-//   /api/partners          {partners: [...]}: the add sheet's Partners (partners.js),
+//   /api/partners          {partners: [...]}: the add sheet's and the Plugins
+//                          page's Partners (partners.js),
 //                          their website and key links through /go
 //   /go/<id>/keys[/<region>], /go/<id>/site[/<region>]
-//                          a partner's key page or website, counted
+//                          a partner's key page or website
 //   /go/<id>/home, /go/<id>/readme
 //                          a sponsor's link from the home page or the
-//                          READMEs (sponsors.js), counted
+//                          READMEs (sponsors.js)
 //   /api/icon?url=<https URL>
 //                          a picture a plugin, market or import link names,
 //                          fetched here so its host sees Cloudflare, not the
@@ -32,6 +33,12 @@
 //                          the contributors page, its table put in from
 //                          public/contributors/<lang>.html (credits-cli.mjs
 //                          wall, at each deploy)
+//   /c/<id>                a contributor's card (cards.js), from
+//                          public/contributors/c/<id>.json
+//   /cards                 every card at once, a deck in WebGL (cards.js
+//                          deckPage, public/deck.js)
+//   /c/<id>/og.jpg         its link preview's picture, drawn by headless
+//                          Chrome (BROWSER) and kept in R2 (CARDS)
 //   /download              the Apple Silicon dmg
 //   /download/mac-arm64    the same;  /download/mac-intel  the Intel dmg
 //   /download/windows      the Windows app (x64);  /download/windows-arm64
@@ -46,14 +53,18 @@
 //                          GitHub's own address for any it doesn't
 //   /dl/<tag>/<file>       a release's file through GitHub's API, the feed's
 //                          url while github.com's download address fails
-//   /r/...                 the pages' PostHog snippet, passed on to PostHog
-//                          (relay, below) so a blocker that knows its host
-//                          doesn't drop the count
 //   /docs, /docs/zh, /docs/ja  the getting-started guide: /docs/start, /docs/<lang>/start
-//   /zh/, /ja/, /de/       the home page in Chinese, Japanese, German (i18n.js);
+//   /zh/, /zh-tw/, /ja/, /de/  the home page in Chinese (Simplified and
+//                          Traditional), Japanese, German (i18n.js);
 //                          / sends a browser that prefers one of them there,
 //                          until a language is picked on the page (the lang
-//                          cookie). /de/ has no docs: its links go to English.
+//                          cookie). /zh-tw/'s docs links go to the Chinese
+//                          docs, /de/'s to English.
+//   /a/<id>, /api/shares, /api/shares/<id>
+//                          shared artifacts: a page a magpie user shared,
+//                          and sharing, updating and taking one down
+//                          (shares.js); a.usemagpie.ai serves their files
+//   /g/<id>, /groups, /api/groups and /api/groups/<id> serve public routing groups.
 //
 // Everything else is the static site in public/.
 
@@ -61,7 +72,13 @@ import { LANGS } from "./i18n.js";
 import { PARTNERS } from "./partners.js";
 import { SPONSORS } from "./sponsors.js";
 import { serve as serveFile, held, onR2, mirror, githubFile } from "./files.js";
-import { handle as pluginStats, prune as prunePlugins } from "./pluginstats.js";
+import { api as shareAPI, page as sharePage, content as shareContent, prune as pruneShares, CONTENT as SHARE_HOST } from "./shares.js";
+import { api as groupAPI, page as groupPage, prune as pruneGroups } from "./groups.js";
+import { api as liveAPI, ShareLive } from "./live.js";
+import { page as cardPage, ogImage as cardPicture, deckPage } from "./cards.js";
+
+// each shared page's data and room (live.js)
+export { ShareLive };
 
 const REPO = "yetone/magpie-releases";
 const SITE = "https://usemagpie.ai";
@@ -90,16 +107,39 @@ const DOC_LANGS = ["zh", "ja"];
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    // shared artifacts' own host serves their files and nothing else
+    if (url.hostname === SHARE_HOST) return shareContent(req, env);
     if (url.hostname.startsWith("www.")) {
       url.hostname = url.hostname.slice(4);
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname === "/api/plugins/tagged") return taggedPlugins(ctx);
-    if (url.pathname === "/api/plugins/readme") return pluginReadme(ctx, url.searchParams.get("name"));
-    if (url.pathname.startsWith("/api/plugins/")) {
-      const got = await pluginStats(req, env, ctx);
+    if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
+      const got = await liveAPI(req, env, ctx);
       if (got) return got;
     }
+    // a path neither knows (a malformed id, an unknown call) is a 404,
+    // not a Worker exception
+    if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
+      return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
+    if (url.pathname.startsWith("/a/")) {
+      const got = await sharePage(req, env);
+      if (got) return got;
+    }
+    if (url.pathname === "/api/groups" || url.pathname.startsWith("/api/groups/")) return groupAPI(req, env, ctx);
+    if (url.pathname.startsWith("/g/") || url.pathname === "/groups" || url.pathname === "/groups/") {
+      const got = await groupPage(req, env);
+      if (got) return got;
+    }
+    if (url.pathname === "/cards" || url.pathname === "/cards/") {
+      const got = await deckPage(req);
+      if (got) return got;
+    }
+    if (url.pathname.startsWith("/c/")) {
+      const got = (await cardPicture(req, env, ctx)) || (await cardPage(req, env, ctx));
+      if (got) return got;
+    }
+    if (url.pathname === "/api/plugins/tagged") return taggedPlugins(ctx);
+    if (url.pathname === "/api/plugins/readme") return pluginReadme(ctx, url.searchParams.get("name"));
     if (url.pathname === "/api/latest") {
       const lang = url.searchParams.get("lang");
       // Settings' Stable and Daily channels; any other channel, or none,
@@ -116,19 +156,15 @@ export default {
     }
     if (url.pathname === "/api/partners") {
       const now = Date.now();
-      if (PARTNERS.some((p) => live(p, now)) && Math.random() < 1 / FETCH_SAMPLE)
-        ctx.waitUntil(capture("magpie partners fetch", { weight: FETCH_SAMPLE, country: country(req) }));
       return json({ partners: served(PARTNERS, now) }, 200, { "Cache-Control": "public, max-age=600" });
     }
     if (url.pathname.startsWith("/go/")) {
-      let id, what, region, to, counted;
+      let to;
       try {
-        [, , id, what, region] = url.pathname.split("/").map(decodeURIComponent);
-        if ((to = goTarget(PARTNERS, id, what, region))) counted = ["magpie partner go", { id, what, region: region || "" }];
-        else if (region === undefined && (to = sponsorTarget(SPONSORS, id, what))) counted = ["magpie sponsor go", { id, where: what }];
+        const [, , id, what, region] = url.pathname.split("/").map(decodeURIComponent);
+        to = goTarget(PARTNERS, id, what, region) || (region === undefined && sponsorTarget(SPONSORS, id, what));
       } catch {}
       if (!to) return new Response("not found\n", { status: 404 });
-      if (req.method === "GET") ctx.waitUntil(capture(counted[0], { ...counted[1], country: country(req) }));
       return new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
     }
     if (url.pathname === "/api/notes") {
@@ -155,7 +191,6 @@ export default {
     if (file) return serveFile(req, env, REPO, file[1], file[2]);
     const dl = url.pathname.match(/^\/dl\/(v[0-9][0-9A-Za-z.+-]*)\/([0-9A-Za-z._+-]+)$/);
     if (dl) return detour(ctx, env, dl[1], dl[2]);
-    if (url.pathname.startsWith(RELAY)) return relay(req, url);
     if (url.pathname === "/download" || url.pathname.startsWith("/download/")) {
       // /download/stable/... and /download/daily/...: the same from that
       // channel's release (the home page's Stable choice, fishmagic80 on X)
@@ -166,7 +201,6 @@ export default {
       const rel = got && (await fromR2(ctx, env, got.rel));
       const asset = rel && rel.assets && rel.assets[SHORT[want] || want];
       if (!asset) return new Response(ch && !got ? `the ${ch} version isn't known yet\n` : "not found\n", { status: ch && !got ? 503 : 404, headers: NO_STORE });
-      if (req.method === "GET") ctx.waitUntil(capture("magpie site download", { link: ch ? ch + "/" + want : want, file: SHORT[want] || want, client: client(req), country: country(req) }));
       return Response.redirect(asset.url, 302);
     }
     // crawlers and old browsers ask for /favicon.ico whatever the page links
@@ -179,98 +213,73 @@ export default {
     // does, until a language is picked
     const doc = url.pathname.match(/^\/docs\/([a-z-]+)(\.html)?$/);
     if (doc && !DOC_LANGS.includes(doc[1]) && (req.method === "GET" || req.method === "HEAD")) {
-      const lang = preferred(req);
+      const lang = LANGS[preferred(req)]?.docs;
       const vary = { Vary: "Accept-Language, Cookie", "Cache-Control": "no-cache" };
       const there = `/docs/${lang}/${doc[1]}`;
       // a page not written in that language yet stays English
       if (DOC_LANGS.includes(lang) && (await env.ASSETS.fetch(new Request(new URL(there, url), { method: "HEAD" }))).ok)
         return new Response(null, { status: 302, headers: { Location: there + url.search, ...vary } });
-      const res = beacon(await withWall(await env.ASSETS.fetch(req), env, url));
+      const res = await withWall(await env.ASSETS.fetch(req), env, url);
       const out = new Response(res.body, res);
       out.headers.append("Vary", "Accept-Language, Cookie");
       out.headers.set("Cache-Control", "no-cache");
       return out;
     }
-    const home = url.pathname.match(/^\/([a-z]{2})(\/(index\.html)?)?$/);
-    if (home && LANGS[home[1]]) {
-      if (!home[2]) return Response.redirect(new URL(`/${home[1]}/`, url).toString(), 301);
+    const home = url.pathname.match(/^\/([a-z]{2}(?:-[a-z]{2})?)(\/(index\.html)?)?$/i);
+    if (home && LANGS[home[1].toLowerCase()]) {
+      const lang = home[1].toLowerCase();
+      if (!home[2] || lang !== home[1]) return Response.redirect(new URL(`/${lang}/`, url).toString(), 301);
       // the English page, fetched afresh: its ETag would also stand for an
       // older dictionary
       const res = await env.ASSETS.fetch(new Request(new URL("/", url), { method: req.method }));
-      return beacon(translate(res, home[1]));
+      return translate(res, lang);
     }
     if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")) {
       const lang = preferred(req);
       const vary = { Vary: "Accept-Language, Cookie", "Cache-Control": "no-cache" };
       if (lang !== "en") return new Response(null, { status: 302, headers: { Location: `/${lang}/`, ...vary } });
-      const res = beacon(await env.ASSETS.fetch(req));
+      const res = await env.ASSETS.fetch(req);
       const out = new Response(res.body, res);
       out.headers.append("Vary", "Accept-Language, Cookie");
       return out;
     }
-    if (url.pathname === "/install.sh" && req.method === "GET")
-      ctx.waitUntil(capture("magpie site install script", { client: client(req), country: country(req) }));
-    return beacon(await withWall(await env.ASSETS.fetch(req), env, url));
+    return withWall(await env.ASSETS.fetch(req), env, url);
   },
   // the crons (wrangler.jsonc's triggers): every quarter hour the ledger
   // the Stable channel is chosen from, then the day's Daily pick, and
-  // Discover's old counts pruned; every five minutes the newest, the
-  // Stable and the Daily release's files into R2
+  // expired share rate limits pruned; every five minutes
+  // the newest, the Stable and the Daily release's files into R2
   async scheduled(event, env, ctx) {
     if (event.cron === MIRROR_CRON) ctx.waitUntil(keepFiles(ctx, env));
     else {
       ctx.waitUntil(keepLedger(env, Date.now()).catch((e) => console.log("ledger", String(e))).then(() => keepDaily(env, Date.now())));
-      ctx.waitUntil(prunePlugins(env));
+      ctx.waitUntil(pruneShares(env).catch((e) => console.log("shares", String(e))));
+      ctx.waitUntil(pruneGroups(env).catch((e) => console.log("groups", String(e))));
     }
   },
 };
 
-// A partner's reach and clicks are counted here, not in the app: the app's
-// own counts (provider.CountPartner) go only from users who let the stats
-// go, and these are what the server sees anyway. /api/partners hands out
-// each partner's website and key page as a /go link, which counts the
-// click (event "magpie partner go") and sends the browser on. Each app
-// fetches the list every six hours, so the fetches tell how many apps a
-// partner can be seen in: one in FETCH_SAMPLE is sent, as "magpie partners
-// fetch" with weight FETCH_SAMPLE (sum it), and only while someone is
-// listed. No id, address or account goes: a country, at most.
-const FETCH_SAMPLE = 10;
-const GO = "https://usemagpie.ai/go/";
-const POSTHOG = "https://us.i.posthog.com/i/v0/e/";
-// the Magpie project's PostHog key, as the app's (internal/stats): it can
-// send events and read nothing
-const POSTHOG_KEY = "phc_nyDyYyrUTRGvNq5U7FBesCyM2j4GdKeqGp8ko7DBerTC";
-
-// live reports whether a partner's term includes now.
-function live(p, now) {
-  return (!p.from || Date.parse(p.from) <= now) && (!p.until || now < Date.parse(p.until));
-}
-
-// served is the list the app gets: those whose term hasn't ended (an
-// ended one stays in partners.js, so the /go links of providers added from
-// it keep working), with their website and key page as /go links. A
-// website's own host goes beside it as siteHost, for the editor's link to
-// read (www.kimi.com, not usemagpie.ai).
+// Partner links lead directly to their published destinations.
 export function served(list, now) {
-  const go = (p, what, r) => GO + [p.id, what, r && r.id].filter(Boolean).map(encodeURIComponent).join("/");
-  const host = (u) => { try { return new URL(u).host; } catch { return ""; } };
-  const linked = (o, p, r) => ({ ...o, ...(o.website && { website: go(p, "site", r), siteHost: host(o.website) }), ...(o.keysUrl && { keysUrl: go(p, "keys", r) }) });
+  const direct = (p) => {
+    if (!p.website) return p;
+    try { return { ...p, siteHost: new URL(p.website).host }; } catch { return p; }
+  };
   return list
     .filter((p) => !p.until || now < Date.parse(p.until))
-    .map((p) => ({ ...linked(p, p), ...(p.regions && { regions: p.regions.map((r) => linked(r, p, r)) }) }));
+    .map((p) => ({ ...direct(p), ...(p.regions && { regions: p.regions.map(direct) }) }));
 }
 
 // goTarget is where a /go link sends the browser: the partner's own key
 // page or website, the region's where it has one. Only partners.js's own
-// addresses, never one the link names. It says it came from magpie, as
-// ref=magpie, unless the address names a ref of its own (a referral code).
+// addresses, never one the link names.
 export function goTarget(list, id, what, region) {
   const p = list.find((x) => x.id === id);
   const field = what === "keys" ? "keysUrl" : what === "site" ? "website" : "";
   if (!p || !field) return "";
-  if (!region) return fromMagpie(p[field] || "");
+  if (!region) return p[field] || "";
   const r = (p.regions || []).find((x) => x.id === region);
-  return r ? fromMagpie(r[field] || p[field] || "") : "";
+  return r ? r[field] || p[field] || "" : "";
 }
 
 // sponsorTarget is where a sponsor's /go link sends the browser: the link
@@ -282,50 +291,19 @@ export function sponsorTarget(list, id, where) {
   return s[where] || "";
 }
 
-function fromMagpie(to) {
-  if (!to) return "";
-  try {
-    const u = new URL(to);
-    if (!u.searchParams.has("ref")) u.searchParams.set("ref", "magpie");
-    return u.toString();
-  } catch {
-    return to;
-  }
-}
-
-// client says whether a browser asked, or a command (curl, wget, a script).
-function client(req) {
-  return /^Mozilla\//.test(req.headers.get("User-Agent") || "") ? "browser" : "command";
-}
-
-function country(req) {
-  return (req.cf && req.cf.country) || "";
-}
-
-// capture sends one event to PostHog, under an id of its own: a count, not
-// a person.
-async function capture(event, props) {
-  try {
-    await fetch(POSTHOG, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ api_key: POSTHOG_KEY, event, distinct_id: crypto.randomUUID(), properties: { ...props, $process_person_profile: false } }),
-    });
-  } catch {}
-}
-
 // preferred is the home page's language for this browser: the one picked on
 // the page (the lang cookie), else the first of its Accept-Language that the
-// site has, else English.
+// site has, else English. Chinese written in Traditional characters (zh-TW,
+// zh-HK, zh-MO, zh-Hant) is zh-tw.
 export function preferred(req) {
-  const picked = (req.headers.get("Cookie") || "").match(/(?:^|;\s*)lang=([a-z]{2})/);
-  if (picked) return LANGS[picked[1]] ? picked[1] : "en";
+  const picked = (req.headers.get("Cookie") || "").match(/(?:^|;\s*)lang=([a-z]{2}(?:-[a-z]{2})?)/i);
+  if (picked) return LANGS[picked[1].toLowerCase()] ? picked[1].toLowerCase() : "en";
   const wants = (req.headers.get("Accept-Language") || "")
     .split(",")
     .map((p, i) => {
       const [tag, ...rest] = p.trim().toLowerCase().split(";");
       const q = rest.map((x) => x.trim()).find((x) => x.startsWith("q="));
-      return { lang: tag.split("-")[0], q: q ? parseFloat(q.slice(2)) || 0 : 1, i };
+      return { lang: /^zh-(tw|hk|mo|hant)\b/.test(tag) ? "zh-tw" : tag.split("-")[0], q: q ? parseFloat(q.slice(2)) || 0 : 1, i };
     })
     .filter((w) => w.lang && w.q > 0)
     .sort((a, b) => b.q - a.q || a.i - b.i);
@@ -365,50 +343,11 @@ function translate(res, lang) {
     rw.on('a[href^="/docs/"]', {
       element: (el) => {
         const href = el.getAttribute("href");
-        if (!href.startsWith(`/docs/${lang}/`)) el.setAttribute("href", `/docs/${lang}/` + href.slice(6));
+        if (!href.startsWith(`/docs/${docs}/`)) el.setAttribute("href", `/docs/${docs}/` + href.slice(6));
       },
     });
   return rw.transform(out);
 }
-
-// relay passes a request of the pages' PostHog snippet (under RELAY) on to
-// PostHog: the library and its config from the assets host, the rest from
-// the ingestion host. The visitor's address goes as X-Forwarded-For, which
-// PostHog reads for the country, and the site's cookies stay here.
-const RELAY = "/r/";
-export async function relay(req, url) {
-  const path = url.pathname.slice(RELAY.length - 1);
-  const host = /^\/(static|array)\//.test(path) ? "us-assets.i.posthog.com" : "us.i.posthog.com";
-  const headers = new Headers(req.headers);
-  for (const h of ["Cookie", "Host"]) headers.delete(h);
-  const ip = req.headers.get("CF-Connecting-IP");
-  if (ip) headers.set("X-Forwarded-For", ip);
-  const body = req.method === "GET" || req.method === "HEAD" ? null : req.body;
-  try {
-    return await fetch(`https://${host}${path}${url.search}`, { method: req.method, headers, body, redirect: "manual" });
-  } catch {
-    return new Response("", { status: 502 });
-  }
-}
-
-// beacon adds PostHog's Web Analytics to a page; every page passes through
-// this one. Cloudflare Web Analytics is not added here: Cloudflare injects
-// its own beacon into worker responses now, and that one reports to this
-// site's /cdn-cgi/rum. A second, manual beacon loaded first and won, and
-// reported to cloudflareinsights.com, which answers 404 for this site's
-// token, so Web Analytics counted no visits at all. PostHog's requests go through RELAY
-// on this site. PostHog keeps its visitor id in
-// localStorage, never a cookie: these pages vary on Cookie (the lang
-// cookie), and a per-visitor cookie would ride on every request. It isn't
-// cookieless, since cookieless drops the address before GeoIP and the
-// country with it. It sends page views and leaves, clicks (autocapture,
-// for heatmaps, dead clicks too), Web Vitals and network timings, uncaught
-// errors, and a session recording with every input masked; the recording
-// and the rest of the project's settings come from its remote config, so
-// flags aren't turned off. Nothing is loaded under Do Not Track or Global
-// Privacy Control. Its project is the daily count's.
-const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true},disable_surveys:true,respect_dnt:true})}</script>`;
-const BEACON = WEB_ANALYTICS;
 
 // The contributors page: its #wall gets the table credits-cli.mjs rendered
 // for that language at deploy. Without it (a deploy that couldn't build
@@ -424,11 +363,6 @@ export async function withWall(res, env, url) {
   } catch {}
   if (!table.includes("<table")) return res;
   return new HTMLRewriter().on("#wall", { element: (el) => el.setInnerContent(table, { html: true }) }).transform(res);
-}
-
-function beacon(res) {
-  if (!(res.headers.get("Content-Type") || "").startsWith("text/html")) return res;
-  return new HTMLRewriter().on("body", { element: (el) => el.append(BEACON, { html: true }) }).transform(res);
 }
 
 // How long answers are kept. A whole answer (from GitHub's API) for TTL; a

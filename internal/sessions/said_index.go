@@ -64,6 +64,9 @@ type SaidFound struct {
 	Total   int       `json:"total"`
 	Cut     bool      `json:"cut,omitempty"`
 	Listing bool      `json:"listing,omitempty"`
+	// LeftOut are the sessions that ran the search (SearchSaidSince's
+	// not) and say it too, as agent:id
+	LeftOut []string `json:"left_out,omitempty"`
 }
 
 // ErrNoWords: a search with no letter or digit to look for.
@@ -119,6 +122,54 @@ func SaidPath() string { return filepath.Join(filepath.Dir(CachePath()), "said-v
 // sessions, or in agent's alone when it is given: at most limit hits.
 func SearchSaid(ctx context.Context, needle, agent string, limit int) (SaidFound, error) {
 	return saidIdx.search(ctx, needle, agent, limit)
+}
+
+// SearchSaidSince is SearchSaid of the sessions last used at since or
+// after (`magpie sessions search --days`), leaving out the sessions it
+// is run from (not, CallersOf): those that say needle are named in
+// LeftOut instead.
+func SearchSaidSince(ctx context.Context, needle, agent string, since time.Time, limit int, not ...Caller) (SaidFound, error) {
+	return saidIdx.searchSince(ctx, needle, agent, since, limit, not...)
+}
+
+// SaidReady brings the index up to date as a search does, but waits for
+// it at most wait, not saidWait: a command run once (`magpie sessions
+// search`) has no next search to find the rest by. progress, when
+// given, is told every second how far it got.
+func SaidReady(ctx context.Context, wait time.Duration, progress func(indexed, total int)) error {
+	return saidIdx.ready(ctx, wait, progress)
+}
+
+func (x *saidIndex) ready(ctx context.Context, wait time.Duration, progress func(indexed, total int)) error {
+	db, err := x.open()
+	if err != nil {
+		return err
+	}
+	if progress != nil {
+		done, gone := make(chan struct{}), make(chan struct{})
+		// progress is not told anything once this returns
+		defer func() { close(done); <-gone }()
+		go func() {
+			defer close(gone)
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					x.mu.Lock()
+					n, of, listed := x.indexed, x.total, x.listed
+					x.mu.Unlock()
+					if listed {
+						progress(n, of)
+					}
+				}
+			}
+		}()
+	}
+	x.fresh(ctx, db, wait)
+	return nil
 }
 
 // ForgetSaid closes the index, so a test's HOME can go: a refresh
@@ -539,6 +590,10 @@ func saidKeys(ctx context.Context, db *sql.DB, terms []string) (map[string]bool,
 const saidReadMost = 6 * time.Second
 
 func (x *saidIndex) search(ctx context.Context, needle, agent string, limit int) (SaidFound, error) {
+	return x.searchSince(ctx, needle, agent, time.Time{}, limit)
+}
+
+func (x *saidIndex) searchSince(ctx context.Context, needle, agent string, since time.Time, limit int, not ...Caller) (SaidFound, error) {
 	out := SaidFound{Hits: []SaidHit{}}
 	terms := saidTerms(needle)
 	if len(terms) == 0 {
@@ -557,10 +612,16 @@ func (x *saidIndex) search(ctx context.Context, needle, agent string, limit int)
 		return out, err
 	}
 	x.mu.Lock()
-	var found []saidSession
+	var found, self []saidSession
 	for k := range keys {
-		if ss, ok := x.sessions[k]; ok && (agent == "" || ss.s.Agent == agent) && Reads(ss.s.Agent) {
-			found = append(found, ss)
+		if ss, ok := x.sessions[k]; ok && (agent == "" || ss.s.Agent == agent) && !ss.s.Last.Before(since) && Reads(ss.s.Agent) {
+			// left out before the reads, so that limit counts other
+			// sessions only
+			if calledFrom(ss.s, not) {
+				self = append(self, ss)
+			} else {
+				found = append(found, ss)
+			}
 		}
 	}
 	out.Indexed, out.Total, out.Listing = x.indexed, x.total, !x.listed
@@ -571,6 +632,11 @@ func (x *saidIndex) search(ctx context.Context, needle, agent string, limit int)
 		}
 		return found[i].s.ID < found[j].s.ID
 	})
+	for _, ss := range self {
+		if _, ok, err := SearchSession(ctx, ss.s, needle); err == nil && ok {
+			out.LeftOut = append(out.LeftOut, SessionRef(ss.s))
+		}
+	}
 	until := time.Now().Add(saidReadMost)
 	for _, ss := range found {
 		if len(out.Hits) == limit || time.Now().After(until) {

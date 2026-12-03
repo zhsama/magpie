@@ -1,96 +1,48 @@
 package gui
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/yetone/magpie/internal/stats"
+	"github.com/yetone/magpie/internal/settings"
 )
 
-// Discover's counts are asked once an hour; a like is taken only for a
-// plugin installed here that Discover lists, is kept on this computer,
-// and moves the count held at once.
-func TestPluginCountsAndLikes(t *testing.T) {
+func TestDiscoveryDoesNotReportThisInstallation(t *testing.T) {
 	h := builtinHome(t)
-	asked, likes := 0, map[string]bool{}
-	wasAsk, wasLike, wasPublic := pluginCountsAsk, pluginLike, pluginPublic
-	t.Cleanup(func() {
-		pluginCountsAsk, pluginLike, pluginPublic = wasAsk, wasLike, wasPublic
-		countsGot, countsAt = nil, countsAt.AddDate(-1, 0, 0)
-	})
-	countsGot = nil
-	fail := false
-	pluginCountsAsk = func(context.Context) (map[string]stats.Counts, error) {
-		asked++
-		if fail {
-			return nil, errors.New("offline")
-		}
-		return map[string]stats.Counts{"opencode-a": {Users: 12, Likes: 3}}, nil
+	var sent atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sent.Add(1) }))
+	t.Cleanup(sink.Close)
+	t.Setenv("MAGPIE_STATS_HOST", sink.URL)
+	t.Setenv("MAGPIE_SITE_HOST", sink.URL)
+	t.Setenv("MAGPIE_SHARE_SITE", sink.URL)
+	if err := os.MkdirAll(settings.Dir(), 0700); err != nil {
+		t.Fatal(err)
 	}
-	pluginLike = func(_ context.Context, name string, on bool) (int, error) {
-		likes[name] = on
-		if on {
-			return 4, nil
-		}
-		return 3, nil
+	if err := os.WriteFile(filepath.Join(settings.Dir(), "install-id"), []byte(strings.Repeat("ab", 16)), 0600); err != nil {
+		t.Fatal(err)
 	}
-	pluginPublic = func(context.Context) []string { return []string{"opencode-a"} }
-
-	get := func() (out struct {
-		Plugins map[string]stats.Counts `json:"plugins"`
-		Liked   []string                `json:"liked"`
-		Error   string                  `json:"error"`
-	}) {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/plugins/counts", nil))
+	var board struct {
+		Plugins, Servers map[string]any
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil || rec.Code != http.StatusOK || board.Plugins == nil || board.Servers == nil || len(board.Plugins)+len(board.Servers) != 0 {
+		t.Fatalf("rankings: %d %s", rec.Code, rec.Body)
+	}
+	for _, route := range []string{"/api/plugins/like", "/api/groups/like", "/api/page"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/plugins/counts", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("counts: %d %s", rec.Code, rec.Body)
+		h.ServeHTTP(rec, httptest.NewRequest("POST", route, strings.NewReader(`{"name":"example","source":"abcdef234567","on":true}`)))
+		if rec.Code < 400 {
+			t.Errorf("%s accepted a tracking event: %d %s", route, rec.Code, rec.Body)
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return
 	}
-	like := func(body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/plugins/like", strings.NewReader(body)))
-		return rec
-	}
-
-	if c := get(); c.Plugins["opencode-a"] != (stats.Counts{Users: 12, Likes: 3}) || len(c.Liked) != 0 {
-		t.Fatalf("first: %+v", c)
-	}
-	get()
-	if asked != 1 {
-		t.Fatalf("asked %d times within the hour", asked)
-	}
-	if rec := like(`{"name":"opencode-b","on":true}`); rec.Code == http.StatusOK || likes["opencode-b"] {
-		t.Fatalf("a plugin not installed here was liked: %d %s", rec.Code, rec.Body)
-	}
-	if rec := like(`{"name":"opencode-a","on":true}`); rec.Code != http.StatusOK || !likes["opencode-a"] {
-		t.Fatalf("like: %d %s", rec.Code, rec.Body)
-	}
-	if c := get(); c.Plugins["opencode-a"].Likes != 4 || !slices.Equal(c.Liked, []string{"opencode-a"}) {
-		t.Fatalf("after a like: %+v", c)
-	}
-	// taking it back needs no install: a plugin removed since keeps no like
-	pluginPublic = func(context.Context) []string { return nil }
-	if rec := like(`{"name":"opencode-a","on":false}`); rec.Code != http.StatusOK || likes["opencode-a"] {
-		t.Fatalf("unlike: %d %s", rec.Code, rec.Body)
-	}
-	if c := get(); c.Plugins["opencode-a"].Likes != 3 || len(c.Liked) != 0 {
-		t.Fatalf("after unlike: %+v", c)
-	}
-	// an hour on, a failed ask keeps what was held
-	countsAt = countsAt.Add(-2 * 60 * 60 * 1e9)
-	fail = true
-	if c := get(); c.Plugins["opencode-a"].Users != 12 || c.Error == "" {
-		t.Fatalf("a failed ask: %+v", c)
+	if sent.Load() != 0 {
+		t.Fatalf("sent %d requests with an existing install id", sent.Load())
 	}
 }
