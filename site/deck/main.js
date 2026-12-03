@@ -208,8 +208,8 @@ function start(cards, renderer, canvas, MC, bird) {
   // over it (layer FRONT, the depth cleared between). Held before the eye it
   // is nearer than every card on the table, but a turn puts its far edge as
   // deep as half its width, up to 0.45, and 翻阅's pile on a wide screen is
-  // only ~0.4 behind it: drawn in one depth, the pile cut through it. It
-  // stays in front on its way back, until it lies in its place again.
+  // only ~0.4 behind it: drawn in one depth, the pile cut through it. Put
+  // back, it leaves the pass once it cuts into no card (clear, below).
   const FRONT = 1;
   let lifted = -1;
   // it is drawn from the atlas, as the deck draws it, until its full-size
@@ -294,6 +294,22 @@ function start(cards, renderer, canvas, MC, bird) {
     return m;
   }
   const inv = new THREE.Matrix4(), eyeV = new THREE.Vector3(), litV = new THREE.Vector3();
+  // a full-size card's foil, lit for where its matrix has it now
+  function foilAt(m, got) {
+    if (!got.mask.length) return;
+    inv.copy(m.matrix).invert();
+    for (const s of [0, 1]) {
+      const u = m.material[s].userData.foil, a = got.a;
+      u.uFoil.value = got.mask[s];
+      u.uOn.value = 1;
+      u.uMetal.value = a.K.metal;
+      sideUnits(u.uEye.value, camera.position, s, a);
+      sideUnits(u.uLit.value, key.position, s, a);
+      u.uCa.value.fromArray(a.SEAL);
+      u.uCb.value.fromArray(a.ROS[s]);
+      u.uSize.value.set(a.W, a.H);
+    }
+  }
   // where p (world) is to side s of a card with matrix mw, in card units:
   // from its top left, y down, z out of that side
   function sideUnits(out, p, s, a) {
@@ -493,13 +509,24 @@ function start(cards, renderer, canvas, MC, bird) {
     }
     return deep;
   }
+  // card i cuts into none of the deck's
+  function clear(i) {
+    axesOf(i);
+    for (let j = 0; j < N; j++) {
+      if (j === i || S[j] <= 0.02 || P[i].distanceToSquared(P[j]) > (0.6 * (S[i] + S[j]) + 0.02) ** 2) continue;
+      axesOf(j);
+      if (sat(i, j) >= 0) return false;
+    }
+    return true;
+  }
   // room around each pair found, so a push within it meets no card unseen
   const GAP = 0.05, PX = new Float32Array(N * 3);
   function collide() {
     ord.length = 0;
     let moving = false;
     // the card in the hand is drawn over the deck in a pass of its own, so it
-    // never shows through another, and nothing pushes it off its way
+    // never shows through another, and nothing pushes it off its way (put
+    // back, it joins the deck as soon as it is clear of every card)
     for (let i = 0; i < N; i++) if (S[i] > 0.02 && i !== lifted) { ord.push(i); if (!pin[i]) moving = true; }
     if (!moving) return;
     for (const i of ord) axesOf(i);
@@ -620,13 +647,18 @@ function start(cards, renderer, canvas, MC, bird) {
   // gravity, linear and square drag, curl; the least it is thrown up, so
   // even a soft flick is long in the air; how hard the air holds it past
   // the top, how long it takes to, and the speed it stops at
-  const GAIN = 3, FAST = 26, GRAV = 1.5, K1 = 0.12, K2 = 0.03, CURL = 0.02, MINUP = 3.2, GRIPK = 1.4, GRIP = 0.7, STOP = 0.06;
+  const GAIN = 5, FAST = 46, GRAV = 1.5, K1 = 0.11, K2 = 0.025, CURL = 0.02, MINUP = 3.2, GRIPK = 1.4, GRIP = 0.7, STOP = 0.06;
   // the spin: at least W0 turns a second as it leaves the hand, faster the
-  // harder it was thrown, braked as (1 - u)^(SPIN - 1) to rest as it stops,
-  // so it keeps most of its speed well into the flight. At most a fifth of
-  // a turn a frame (W1 at 60Hz, twice that at 120Hz): a card, the same
-  // turned half round, never looks to spin back
-  const W0 = 10.5, W1 = 12, SPIN = 2.5;
+  // harder it was thrown. It keeps that speed a while, is half as fast
+  // half way, and eases to rest as it stops (its speed 1 - 3u² + 2u³ of
+  // the flight u; spun, the share of its turns made by u), so it settles
+  // into the pose and doesn't break off spinning. At most W1 turns a
+  // second at 60Hz (twice that at 120Hz), 0.3 of a turn a frame: smeared
+  // over its turn (smear), it never looks to spin back. Without the smear
+  // (no float target) a fifth of a turn a frame. SPIN: its speed leaving
+  // over its mean speed in the air
+  const W0 = 14, W1 = 18, SPIN = 2;
+  const spun = (u) => 2 * u - 2 * u ** 3 + u ** 4;
   // the chase: how long behind the card in time, or how far behind it if
   // that is sooner; how long it takes to come round behind it, and how far
   // out to the side
@@ -692,8 +724,8 @@ function start(cards, renderer, canvas, MC, bird) {
     deal.reach = deal.C.distanceTo(deal.P0);
     // whole turns, so it ends square: fastest as it leaves the hand, the
     // harder it was thrown the faster, and slowing to a stop as it stops
-    const top = clamp(0.2 * hz, W1, 2 * W1);
-    deal.turns = clamp(Math.floor((clamp(11 + sp / 3, W0, top) * deal.land) / SPIN), 4, 80);
+    const top = acc ? clamp(0.3 * hz, W1, 2 * W1) : clamp(0.2 * hz, 12, 24);
+    deal.turns = clamp(Math.floor((clamp(14 + sp / 3, Math.min(W0, top), top) * deal.land) / SPIN), 4, 120);
     deal.spin = -deal.side * deal.turns * 2 * Math.PI;
     deal.lean = Math.min(1, sp / 3);
     // the pose: its face turned a little off where the camera ends, which
@@ -728,7 +760,7 @@ function start(cards, renderer, canvas, MC, bird) {
       // spins, and over the second half rights itself into the pose
       const eR = inOut(clamp((u - 0.4) / 0.6, 0, 1));
       const tilt = 0.8 * deal.lean * outC(clamp(t / 0.2, 0, 1)) * (1 - eR);
-      q.copy(deal.Q0).slerp(poseQ(tmpQ2), eR).multiply(tmpQ.setFromEuler(tmpE.set(tilt, 0, deal.spin * (1 - (1 - u) ** SPIN))));
+      q.copy(deal.Q0).slerp(poseQ(tmpQ2), eR).multiply(tmpQ.setFromEuler(tmpE.set(tilt, 0, deal.spin * spun(u))));
       return;
     }
     // stopped: it locks into the pose with one shiver about its upright, and holds
@@ -1097,6 +1129,73 @@ function start(cards, renderer, canvas, MC, bird) {
   new ResizeObserver(resize).observe(canvas);
 
   // the screen's frames a second, for the deal's fastest spin
+  // the dealt card spinning fast is drawn as a camera sees it: smeared
+  // over the turn it makes in the frame, the frame's turns drawn into a
+  // target of their own, each at 1/k, and that laid over the deck. Drawn
+  // sharp each frame, a card a third of a turn on from the last looks to
+  // stand still or turn back (it is the same turned half round); smeared,
+  // it is a blur round its middle, the faster the wider, and can spin as
+  // fast as it is thrown. Turns only: the camera is with it, so its way
+  // is no smear on the screen
+  const BLUR = 2, SMEAR = 0.05, SUBS = 12;
+  const half = renderer.extensions.has("EXT_color_buffer_float") || renderer.extensions.has("EXT_color_buffer_half_float");
+  const acc = half ? new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }) : null;
+  const laid = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: { tAcc: { value: acc && acc.texture } },
+    vertexShader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }",
+    // the sum is of linear light, as the frame's own turns are: toned and
+    // put in the screen's colours here, as the deck is when drawn
+    fragmentShader: "uniform sampler2D tAcc;\nvarying vec2 vUv;\nvoid main() {\nvec4 a = texture2D(tAcc, vUv);\nif (a.a < 1e-3) discard;\ngl_FragColor = vec4(a.rgb / a.a, min(a.a, 1.));\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}",
+    transparent: true, depthTest: false, depthWrite: false,
+  }));
+  laid.frustumCulled = false;
+  laid.layers.enableAll();
+  const over = new THREE.Scene();
+  over.add(laid);
+  const sm = { q: new THREE.Quaternion(), p: V3(), v: new THREE.Vector2(), keep: [], cc: new THREE.Color() };
+  function smear(dt) {
+    const i = lifted;
+    state.smear = 0;
+    if (!acc || !deal.on || i !== state.held || dt <= 0) return false;
+    const t = state.t - deal.t0;
+    if (t >= deal.land) return false;
+    cardAt(Math.max(0, t - dt), sm.p, sm.q);
+    const turn = sm.q.angleTo(Q[i]);
+    if (turn < SMEAR) return false;
+    const k = clamp(Math.ceil(turn / 0.14), 2, SUBS);
+    const m = pool.find((x) => x.visible && x.userData.i === i) || one, got = m === one ? null : big.get(i);
+    // what else is in the pass (the dust) as it is
+    m.layers.set(BLUR);
+    renderer.render(scene, camera);
+    renderer.getDrawingBufferSize(sm.v);
+    if (acc.width !== sm.v.x || acc.height !== sm.v.y) acc.setSize(sm.v.x, sm.v.y);
+    const cc = renderer.getClearColor(sm.cc), ca = renderer.getClearAlpha();
+    renderer.setRenderTarget(acc);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    sm.keep = m.material.map((x) => [x.blending, x.blendSrc, x.blendDst, x.blendAlpha]);
+    for (const x of m.material) { x.blending = THREE.CustomBlending; x.blendSrc = THREE.ConstantAlphaFactor; x.blendDst = THREE.OneFactor; x.blendAlpha = 1 / k; }
+    camera.layers.set(BLUR);
+    for (let j = 0; j < k; j++) {
+      cardAt(Math.max(0, t - (dt * j) / k), sm.p, sm.q);
+      tmpM.compose(P[i], sm.q, tmpV.set(S[i], S[i], S[i] * TH[i]));
+      if (m === one) { one.setMatrixAt(0, tmpM); one.instanceMatrix.needsUpdate = true; }
+      else { m.matrix.copy(tmpM); m.matrixWorldNeedsUpdate = true; if (got) foilAt(m, got); }
+      renderer.clearDepth();
+      renderer.render(scene, camera);
+    }
+    m.material.forEach((x, n) => { [x.blending, x.blendSrc, x.blendDst, x.blendAlpha] = sm.keep[n]; });
+    tmpM.compose(P[i], Q[i], tmpV.set(S[i], S[i], S[i] * TH[i]));
+    if (m === one) { one.setMatrixAt(0, tmpM); one.instanceMatrix.needsUpdate = true; }
+    else { m.matrix.copy(tmpM); m.matrixWorldNeedsUpdate = true; if (got) foilAt(m, got); }
+    m.layers.set(FRONT);
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(cc, ca);
+    renderer.render(over, camera);
+    camera.layers.set(FRONT);
+    state.smear = k;
+    return true;
+  }
   let last = performance.now(), shown = -2, frames = 0, hz = 60;
   const scoreOf = new Float32Array(N), want = [], best = [];
   function frame(now) {
@@ -1233,9 +1332,13 @@ function start(cards, renderer, canvas, MC, bird) {
       if (S[i] > 0.05 || out.s > 0.05) mv = Math.max(mv, state.t < due[i] ? 1 : P[i].distanceTo(out.p) / Math.max(out.s, 0.1));
       // the card in the hand's own way still to go, its turn too
       if (i === state.held) hm = Math.max(P[i].distanceTo(out.p), Q[i].angleTo(out.q));
-      // the card put back lies in its place: back into the deck's own pass
-      if (i === lifted && i !== state.held && P[i].distanceTo(out.p) < 0.002 && Q[i].angleTo(out.q) < 0.01 && Math.abs(S[i] - out.s) < 0.005) lifted = -1;
     }
+    // the card put back goes back into the deck's own pass as soon as it
+    // cuts into no card: from there it goes in among the others, hidden by
+    // those before it and pushed off any it would cut, as any card on its
+    // way is. Held over the deck to the end, it showed over the cards it
+    // went in behind, then dropped behind them all at once
+    if (lifted >= 0 && lifted !== state.held && clear(lifted)) lifted = -1;
     if (!still) collide();
     // how long each one on its way has come no nearer its place, pushes
     // and all (a push back and forth between two others is no nearer)
@@ -1294,20 +1397,7 @@ function start(cards, renderer, canvas, MC, bird) {
       m.userData.i = i;
       m.matrix.compose(P[i], Q[i], tmpV.set(S[i], S[i], S[i] * TH[i]));
       m.matrixWorldNeedsUpdate = true;
-      if (got.mask.length) {
-        inv.copy(m.matrix).invert();
-        for (const s of [0, 1]) {
-          const u = m.material[s].userData.foil, a = got.a;
-          u.uFoil.value = got.mask[s];
-          u.uOn.value = 1;
-          u.uMetal.value = a.K.metal;
-          sideUnits(u.uEye.value, camera.position, s, a);
-          sideUnits(u.uLit.value, key.position, s, a);
-          u.uCa.value.fromArray(a.SEAL);
-          u.uCb.value.fromArray(a.ROS[s]);
-          u.uSize.value.set(a.W, a.H);
-        }
-      }
+      foilAt(m, got);
       m.material[2].color.setHex(RIM[got.a.tier]);
       const sh = Math.min(1, SH[i]);
       m.material[0].color.setScalar(sh); m.material[1].color.setScalar(sh);
@@ -1332,7 +1422,7 @@ function start(cards, renderer, canvas, MC, bird) {
       camera.layers.set(FRONT);
       renderer.autoClear = false;
       renderer.clearDepth();
-      renderer.render(scene, camera);
+      if (!smear(dt)) renderer.render(scene, camera);
       renderer.autoClear = true;
     }
     // what is left of the frame goes to the atlas
