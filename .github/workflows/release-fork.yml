@@ -93,7 +93,7 @@ jobs:
 
   mac:
     needs: meta
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,8 +108,11 @@ jobs:
           BUILD: ${{ needs.meta.outputs.build }}
         run: |
           set -euo pipefail
-          make app VERSION="$BUILD"
-          test "$(uname -m)" = "arm64"
+          # The asset packer runs on Intel. Only the application targets Apple Silicon.
+          make assets-pack
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 CC="/usr/bin/clang -arch arm64" CXX="/usr/bin/clang++ -arch arm64" \
+            make -o assets-pack app VERSION="$BUILD"
+          test "$(lipo -archs magpie.app/Contents/MacOS/magpie)" = arm64
           # no pipe: grep -q would end strings early, and pipefail read
           # its SIGPIPE as no match
           if LC_ALL=C grep -aqE 'phc_[A-Za-z0-9]{40,}' magpie.app/Contents/MacOS/magpie; then
