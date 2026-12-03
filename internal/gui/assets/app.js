@@ -2692,7 +2692,7 @@ function paintUpdateAll(fresh = false) {
     b.append(svg(CLI_SPIN, 11, 1.8), el("span", "", t("Updating…")));
     parts.push(b);
   } else if (cliAll) {
-    say.textContent = updatedSay();
+    say.textContent = updatedSay(); // agentsupdateall.js, which set cliAll
     // one line, cut short when narrow: every change and error in full here
     say.title = [...cliAll.changed, ...cliAll.failed.map((f) => f.msg)].join("\n");
   } else {
@@ -2716,15 +2716,6 @@ function paintUpdateAll(fresh = false) {
 // Update all updates every agent behind in turn (updateAllNow, in
 // agentsupdateall.js, loaded when it is clicked)
 const updateAllCLIs = () => import("./agentsupdateall.js").then(() => updateAllNow(), statusErr);
-
-// how an Update all went, with each agent's versions from and to
-function updatedSay() {
-  const ok = cliAll.n - cliAll.failed.length, list = cliAll.changed.join(", ");
-  if (!cliAll.failed.length) return t("{n} agents updated: {list}", { n: ok, list });
-  const names = cliAll.failed.map((f) => f.name).join(", ");
-  return ok ? t("{ok} of {n} agents updated: {list} · {failed} didn't: {names}", { ok, n: cliAll.n, list, failed: cliAll.failed.length, names })
-    : t("{ok} of {n} agents updated · {failed} didn't: {names}", { ok, n: cliAll.n, failed: cliAll.failed.length, names });
-}
 
 // ---------- installing the agents not here (#727) ----------
 // Under the list, the agents magpie knows that aren't on this machine, each
@@ -6938,7 +6929,9 @@ let tapBack = false;
 {
   let d, clicked, held = false, loose = null, eat = false, wait = 0;
   const mouse = (e) => e.isTrusted && e.isPrimary && !e.button && e.pointerType === "mouse";
-  const sel = 'button, a[href], summary, label, .opt, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="option"]';
+  // a picker's row (#list li) is one too: a tap on a model let go first
+  // took three taps to pick it (lcy257 on X)
+  const sel = 'button, a[href], summary, label, .opt, #list li, [role=button], [role=tab], [role=switch], [role=checkbox], [role=radio], [role=menuitem], [role=option]';
   const drag = (el) => getComputedStyle(el).getPropertyValue("--wails-draggable").trim() === "drag";
   const fire = (el) => { if (el && !clicked && el.isConnected && !el.disabled && !el.closest('[inert], [aria-disabled="true"]') && !drag(el)) el.click(); };
   const press = (el) => { clicked = false; setTimeout(() => fire(el), 30); };
@@ -14323,12 +14316,7 @@ function accountQuota(data, user, capFor = () => 0, settable = null, prov) {
     if (q?.error) line.title = none.title = q.error;
     return line;
   }
-  if (q.balance) {
-    const balance = el("span", "aq-w aq-balance");
-    balance.title = t("What is left on the account besides its windows");
-    balance.append(el("span", "aq-n", t("Balance")), el("b", "", q.balance));
-    line.append(balance);
-  }
+  line.append(...aqBalance(q)); // its balance, unless a window tells it (page.js)
   // every window the account has, each with when it starts again and its
   // own cap (Axel Burks on Discord: past the third a window was in this
   // line's tooltip only, its reset and cap out of reach; CoderMaurice on
@@ -21478,6 +21466,9 @@ function renderAgentPrefs() {
   const hb = el("div", "", compactRow), cw = s.codexWindow, hd = (n) => hb.appendChild(el("div", "compact-held", n));
   if (s.codexCompactKeys) hd(el("span", "", t("Codex's config.toml sets {keys}, read before Long conversations", { keys: s.codexCompactKeys }))).appendChild(el("button", "text", t("Take it out"))).onclick = () => prefWrite(api("settings/codex-compact-held/drop", {}));
   if (cw) hd(t("Codex compacts {model} at 90% of its {n} window, before Long conversations; set a larger one in its provider's Context window", cw));
+  // an agent with a Long conversations of its own doesn't follow this row,
+  // said under it (agentcompact.js: Claude Code kept 272K in Docker)
+  if (Object.keys(s.agentCompacts || {}).length) modDraw("compactOwnLines", () => import("./agentcompact.js"), () => compactOwnLines(hb, s));
   $("#fullContextSegs").replaceChildren(hb);
   // Codex's background compaction (#2490): [features.async_compaction] and
   // its threshold, written where magpie routes Codex (codex_async.go)
