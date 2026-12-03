@@ -786,6 +786,12 @@ magpie.plugin("library", (ctx) => {
       const fresh = x && rowOf(x).querySelector(":scope > .lib-agents");
       if (!me.box.isConnected) { if (failed) render(); } // drawn again meanwhile, from the clicks
       else if (fresh && !morphChips(me.box, fresh)) me.box.replaceWith(fresh);
+      if (list === "skills" && tab === "skills") {
+        for (const card of page.querySelectorAll(".lib-project[data-dir]")) {
+          const p = lib.projects.find((p) => p.dir === card.dataset.dir);
+          if (p) card.replaceWith(projectCard(p, "skills"));
+        }
+      }
     };
     go.rows = true; // its chips are a row's: an agent's profiles go into one
     go.key = path + "\n" + name;
@@ -1707,9 +1713,9 @@ magpie.plugin("library", (ctx) => {
 
     if (memStatus === "active" && !words.length && !memScope && !memPicking && (mem.suggestions || []).length) body.append(memSuggestions());
     // what is learned waits here unseen by agents, which read and search
-    // only what is kept, or what a second conversation proposed too (#8712;
+    // only what is approved, or what a second conversation proposed too (#8712;
     // af3g453f on X took 378 of these for memories in use)
-    if (memStatus === "candidate" && shown.length) body.append(el("p", "lib-intro lib-memreview", t("Agents don't use these until you keep them or a second conversation says the same.")));
+    if (memStatus === "candidate" && shown.length) body.append(el("p", "lib-intro lib-memreview", t("Agents don't use these until you approve them or a second conversation says the same.")));
     const list = el("div", "list lib-list lib-mems" + (memPicking ? " picking" : ""));
     if (memOpen === "new") list.append(memDetail(null));
     // the one open to edit is drawn wherever it is in the list
@@ -1882,7 +1888,7 @@ magpie.plugin("library", (ctx) => {
         if (ok) { memPicked.clear(); memAnchor = null; memSure = false; render(); }
       };
       // what the status shown moves them to: kept, archived or brought back
-      const to = memStatus === "candidate" ? ["active", t("Keep"), t("{n} kept", { n })]
+      const to = memStatus === "candidate" ? ["active", t("Approve for use"), t("{n} approved for use", { n })]
         : memStatus === "active" ? ["archived", t("Archive"), t("{n} archived", { n })]
         : ["active", t("Restore"), t("{n} restored", { n })];
       bar.append(button(to[1], "action lib-updall lib-memto", () => act("memory/status", { ids, status: to[0] }, to[2])));
@@ -1959,7 +1965,8 @@ magpie.plugin("library", (ctx) => {
     const acts = el("div", "lib-acts");
     if (d.on) {
       acts.append(memModelPick(d), ...[memEffortPick(d)].filter(Boolean), memRangePick(d));
-      if (!d.running) acts.append(button(t("Read now"), "action lib-distnow", () => distChange("memory/distill/run", {})));
+      if (d.canRunHere === false) w.append(el("div", "sub", t("Run by the magpie serving the gateway")));
+      else if (!d.running) acts.append(button(t("Read now"), "action lib-distnow", () => distChange("memory/distill/run", {})));
       else if (d.of > 1) acts.append(button(t("Stop"), "action lib-diststop", () => distChange("memory/distill/stop", {})));
     }
     acts.append(toggle(d.on, t("Learn from conversations"), (on) => distChange("memory/distill", { on, model: d.model || "" })));
@@ -1987,7 +1994,8 @@ magpie.plugin("library", (ctx) => {
     const acts = el("div", "lib-acts");
     if (ch.length && !d.undone && !d.dreaming) acts.append(button(t("Undo"), "action lib-dreamundo", () => distChange("memory/dream/undo", {}, true)));
     if (d.dream && !d.on) acts.append(memModelPick(d), ...[memEffortPick(d)].filter(Boolean));
-    if (d.dream && !d.dreaming && !d.running) acts.append(button(t("Tidy now"), "action lib-dreamnow", () => distChange("memory/dream/run", {})));
+    if (d.dream && d.canRunHere === false) w.append(el("div", "sub", t("Run by the magpie serving the gateway")));
+    else if (d.dream && !d.dreaming && !d.running) acts.append(button(t("Tidy now"), "action lib-dreamnow", () => distChange("memory/dream/run", {})));
     acts.append(toggle(d.dream, t("Tidy up every night"), (on) => distChange("memory/dream", { on })));
     r.append(glyph(GLYPH.backup), w, acts);
     return r;
@@ -2195,7 +2203,7 @@ magpie.plugin("library", (ctx) => {
     const acts = el("div", "lib-acts");
     if (m) {
       acts.append(button(m.pinned ? t("Unpin") : t("Pin"), "action", () => memChange("memory", { id: m.id, pinned: !m.pinned })));
-      if (m.status === "candidate") acts.append(button(t("Keep"), "action", () => memChange("memory", { id: m.id, status: "active" }, t("Kept"))));
+      if (m.status === "candidate") acts.append(button(t("Approve for use"), "action", () => memChange("memory", { id: m.id, status: "active" }, t("Approved for use"))));
       else if (m.status === "active") acts.append(button(t("Archive"), "action", () => { memOpen = null; memChange("memory", { id: m.id, status: "archived" }, t("Archived")); }));
       else acts.append(button(t("Restore"), "action", () => { memOpen = null; memChange("memory", { id: m.id, status: "active" }, t("Restored")); }));
       const sure = memRemoving === m.id;
@@ -4319,7 +4327,7 @@ magpie.plugin("library", (ctx) => {
       return list;
     };
 
-    modal = { save: () => closeLibModal(true) };
+    modal = { save: () => closeLibModal(true), dirty: () => false };
     openLib(ed);
     load();
   }
@@ -4574,7 +4582,7 @@ magpie.plugin("library", (ctx) => {
       }
     };
     draw();
-    modal = { save: () => (bar.querySelector(".lib-huball") || done).click() };
+    modal = { save: () => (bar.querySelector(".lib-huball") || done).click(), dirty: () => false };
     openLib(ed);
   }
 
@@ -5612,7 +5620,7 @@ magpie.plugin("library", (ctx) => {
     ready.failed = (msg) => {
       // the server as saved: Sign in saved the form first when it differed
       if (d.hub !== "direct" && lib.servers.find((x) => x.name === d.name)?.hub === "direct") {
-        d.hub = "direct";
+        original.hub = d.hub = "direct";
         drawKeep();
       }
       if (!msg.startsWith(NO_REGISTRATION) || !appBox) return;
@@ -5873,7 +5881,7 @@ magpie.plugin("library", (ctx) => {
       const was = await send();
       report(lib.result, was ? t("{name} saved", { name: d.name }) : "");
       ok.textContent = t("Save");
-      original = JSON.stringify(d);
+      original = structuredClone(d);
       render();
       return s.name;
     }
@@ -5899,8 +5907,8 @@ magpie.plugin("library", (ctx) => {
         status(t("Filled in from what you pasted"), "ok");
       } else pasteMany(found, d.agents);
     });
-    let original = JSON.stringify(d);
-    modal = { save, dirty: () => !!jsonBad || JSON.stringify(d) !== original };
+    let original = structuredClone(d);
+    modal = { save, dirty: () => !!jsonBad || JSON.stringify(d) !== JSON.stringify(original) };
     openLib(ed);
     if (!s) requestAnimationFrame(() => name.focus());
   }
@@ -8822,14 +8830,20 @@ magpie.plugin("library", (ctx) => {
       ? t("Copies are made again whenever the library's skill changes; edits made to them are replaced.")
       : t("Links follow the library's skill: an update reaches the project at once.")));
     const all = projectAgents();
-    const shown = projectShown.get(p.dir) || new Set();
+    card.dataset.dir = p.dir;
+    const shown = projectShown.get(p.dir) || new Map();
     projectShown.set(p.dir, shown);
-    const has = (s) => !!(p.skills[s.name]?.length || p.problems?.[s.name] || p.skillsOff?.[s.name]?.length);
-    for (const s of lib.skills) if (has(s)) shown.add(s.name);
-    opts.append(projectSkillsPick(p, all, has));
+    opts.append(projectSkillsPick(p, all));
     card.append(opts);
 
-    const listed = lib.skills.filter((s) => shown.has(s.name));
+    const listed = lib.skills.filter((s) => {
+      // A chip can be clicked back while the card is open. A change in the
+      // Library ends that temporary row along with its old exclusion.
+      const agents = (s.agents || []).join("\n");
+      if (shown.get(s.name) !== agents) shown.delete(s.name);
+      if (p.skills[s.name]?.length || p.problems?.[s.name] || projectSkillExcluded(p, s)) shown.set(s.name, agents);
+      return shown.has(s.name);
+    });
     if (!listed.length) card.append(el("p", "lib-aside lib-projfoot lib-projnone", t("No skills yet")));
     for (const s of listed) {
       const row = el("div", "row lib-row lib-projskill");
@@ -8886,7 +8900,11 @@ magpie.plugin("library", (ctx) => {
   // already, or, in a project with none yet, to every agent here that
   // reads a project's skills; its chips change that after. One unticked is
   // taken out of the project. The rest keep their agents.
-  function projectSkillsPick(p, all, has) {
+  function projectSkillExcluded(p, s) {
+    return p.skillsOff?.[s.name]?.some((id) => s.agents?.includes(id));
+  }
+
+  function projectSkillsPick(p, all) {
     const b = menuButton(t("Skills"), "lib-projpick", () => {
       // a skill from the Library is ticked while on in the project for
       // an agent that can have it turned off here; unticking turns it off
@@ -8906,16 +8924,15 @@ magpie.plugin("library", (ctx) => {
         const byName = (n) => lib.skills.find((s) => s.name === n);
         let adds = next.filter((n) => !now.includes(n)), outs = now.filter((n) => !next.includes(n));
         // from the Library: on and off in the project, not the project's own
-        const back = adds.filter((n) => p.skillsOff?.[n]?.length);
+        const back = adds.filter((n) => projectSkillExcluded(p, byName(n)));
         const offs = outs.filter((n) => inherited(byName(n)));
         adds = adds.filter((n) => !back.includes(n));
         outs = outs.filter((n) => !offs.includes(n));
         if (back.length) {
+          for (const n of back) projectShown.get(p.dir)?.delete(n);
           await change("projects/skill-off", { dir: p.dir, names: back, agents: [] }, t("{item} is back on in {name}", { item: back.join(", "), name: p.name }));
         }
         if (offs.length) {
-          const shown = projectShown.get(p.dir);
-          for (const n of offs) shown?.add(n);
           const ids = [...new Set(offs.flatMap((n) => global(byName(n))))];
           await change("projects/skill-off", { dir: p.dir, names: offs, agents: ids }, t("{item} is off in {name} for {agents}", { item: offs.join(", "), name: p.name, agents: ids.map(nameOf).join(", ") }));
         }
@@ -9443,7 +9460,9 @@ magpie.plugin("library", (ctx) => {
   // Updates by themselves (0xYaCo on X): with the switch on, magpie checks
   // the skills from GitHub and git repositories as this page does and
   // fetches again each one changed there; one changed here keeps its
-  // Update button (skill_autoupdate.go). Only with such a skill to update.
+  // Update button (skill_autoupdate.go). The switch is under every list of
+  // skills, off too (TrongChen, #8487): hidden while off, it couldn't be
+  // found again once switched off.
   // the skills an update by themselves fetched again, "" for none
   function updatedSaid(res) {
     const up = res?.updated || [];
@@ -9451,7 +9470,6 @@ magpie.plugin("library", (ctx) => {
   }
 
   function skillAutoPart() {
-    if (!lib.autoUpdateSkills && !lib.skills.some((s) => s.kind === "github" || s.kind === "git")) return [];
     const list = el("div", "list lib-list lib-hublist lib-skillauto");
     const row = el("div", "row lib-row lib-hub");
     const who = el("div", "who");
@@ -11969,7 +11987,13 @@ magpie.plugin("library", (ctx) => {
 
   // ---------- the dialog ----------
 
-  function openLib(content) { openModal(content); $("#modal").classList.add("lib"); }
+  function openLib(content) {
+    const box = $("#modal");
+    const replacing = !box.hidden && !box.classList.contains("out") && !box.contains(content);
+    openModal(content);
+    box.classList.add("lib");
+    if (replacing) markModalSaved();
+  }
   async function closeLibModal(saved = false) {
     if (saved !== true && (modal?.dirty?.() ?? modalFormDirty()) && !(await confirmDiscard())) return false;
     modal = null;

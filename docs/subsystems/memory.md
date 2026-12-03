@@ -58,7 +58,7 @@ A memory is one short text (`MaxText` runes) with:
 | `kind` | profile, preference, rule, reference, fact, procedure, episode | how long it stays true and where it goes in the digest. A field of its own, not a tag. |
 | `tags` | free words (`CleanTags`) | the user's own grouping. |
 | `origin` | user, agent, imported, inferred | who wrote it. An agent's save never changes text the user wrote (`TestUsersMemoryNotChangedByAnAgentsSave`). |
-| `status` | active, candidate, archived, superseded | only active ones are searched by default and digested. Candidates wait under "To review", whose list says agents don't use them until kept or a second conversation says the same (`.lib-memreview`). |
+| `status` | active, candidate, archived, superseded | only active ones are searched by default and digested. Candidates wait under "To review", whose list says agents don't use them until approved for use or a second conversation says the same (`.lib-memreview`). |
 | `pinned` | bool | first in lists and digests. |
 
 Times (`created`, `updated`) are RFC3339 in the zone the memory was saved
@@ -404,7 +404,13 @@ further (`State.Since`), unless a range is picked.
   `{on, model, effort?, days?, keep?}` (switching on, a new model, or a
   longer range reads at once; keep reads nothing; a bad level or range is
   a 400, `TestDistillRangeAndEffortRoutes`, `TestDistillKeepRoute`) and
-  `POST /api/memory/distill/run`. The row polls every 2s while a run
+  `POST /api/memory/distill/run`. Only the magpie serving the gateway offers
+  Read now and Tidy now (`canRunHere`): another one (the app beside
+  `magpie serve`, `magpie web` beside the app) says "Run by the magpie
+  serving the gateway" in their place, saves the settings without reading
+  at once, and answers both run routes 409 before starting anything or
+  writing the last run (`TestManualMemoryRunsRequireGateway`, #8204).
+  The row polls every 2s while a run
   goes and reloads the memories when it ends. Search by meaning's row
   polls the same way while the model downloads or memories wait to be
   read. A poll that reads nothing new draws nothing; one that does

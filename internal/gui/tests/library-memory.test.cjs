@@ -146,6 +146,23 @@ const words = {
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: Memory names the gateway owner when manual runs are unavailable here`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 980, height: 860 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => localStorage.setItem("magpie.libTab", "memory"));
+    const dist = { ...distill(), on: true, dream: true, canRunHere: false };
+    await page.route("**/*", server("en", memories(), [], dist, semantic()));
+    await page.goto("http://magpie.test/");
+    await page.locator('button[data-view="library"]').click();
+    for (const row of [".lib-memdistill", ".lib-memdream"]) {
+      const settings = page.locator(`${view} ${row}`);
+      await settings.locator("button.lib-switch").waitFor();
+      assert.match(await settings.textContent(), /magpie serving the gateway/);
+      assert.equal(await settings.locator(".lib-distnow, .lib-dreamnow").count(), 0);
+    }
+  });
+
   test(engine + ": the Library's Memory tab lists, searches, adds, edits, keeps and deletes memories", async (t) => {
     assert(["chromium", "webkit"].includes(engine), "BROWSER must be chromium or webkit");
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -298,10 +315,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           // reader's language (af3g453f on X took them for memories in use)
           const note = page.locator(`${view} .lib-memreview`);
           assert.equal(await note.count(), 1);
-          if (lang === "en") assert.equal(await note.textContent(), "Agents don't use these until you keep them or a second conversation says the same.");
+          if (lang === "en") assert.equal(await note.textContent(), "Agents don't use these until you approve them or a second conversation says the same.");
           else assert.doesNotMatch(await note.textContent(), /Agents don't/);
           await guessed.click();
-          await page.locator(`${view} .lib-memdetail .lib-acts button`).nth(1).click();
+          const approve = page.locator(`${view} .lib-memdetail .lib-acts button`).nth(1);
+          if (lang === "zh") assert.equal(await approve.textContent(), "确认使用");
+          await approve.click();
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 0);
           assert.equal(await note.count(), 0, "the note stays over an empty list");
           s = sent.findLast((x) => x.path === "/api/memory");

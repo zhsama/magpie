@@ -1323,13 +1323,20 @@ model.
 the Usage page's summary and request ledger from the same builders as the
 window's `/api/usage` and `/api/usage/requests`
 ([`internal/usageapi`](../../internal/usageapi/usageapi.go)), read-only and
-without conversation text. They follow `/v1/magpie/quotas`' guard: this
+without conversation text. The summary is the gateway's calls alone
+(`usageapi.State` and `usage.Summarize`). The complete request ledger
+includes the agents' own calls read from their session files, and its
+totals, `through`, `direct` and `by` cover every matching request even
+when `limit=1` limits `rows` to one. They follow `/v1/magpie/quotas`'
+guard: this
 machine, or another with an enabled gateway key, behind the same Host check.
 A key that is held (`heldKey`: a budget, models or accounts) is refused the
 summary and gets the ledger filtered to its own `CallerKey`, with its filter
 lists cut to its own rows (`usageapi.OwnPage`): the ledger's facets are drawn
 from every call in the period, so without the cut they would name other keys.
 `TestUsageOverGateway` covers both, and a red when either cut is removed.
+`TestUsageSummaryIsGatewayOnlyAndRequestsIncludeSessions` fixes the two
+scopes over the real gateway handlers and `lanGuard` (#8311, zane668).
 A page of the ledger, the heatmap and a key's own page take a turn before
 they read anything (`usage.QueryPageContext`, `HeatmapOfContext`,
 [`query_gate.go`](../../internal/usage/query_gate.go)): three are worked
@@ -1561,6 +1568,22 @@ agent's launch command (the gateway's variables and `--model`) with
 Subagents (`parent_conversation_id`) are not read. On Windows, agy's
 conversations in a WSL distro's `~/.gemini/antigravity-cli` are read with
 the distro's other sessions (`wslScan`, `TestWSLAntigravityApp`).
+Cindy runs agy ACP as a plugin with an isolated data folder for each
+Antigravity account. `cindyAgyDirs` lists
+`<Cindy data>/owners/*/plugin-engine-accounts/_root__cindy-antigravity-acp/agy/*/.gemini/antigravity-cli`,
+for both the `Cindy` and `CindyGlobal` builds, under the exact plugin id.
+Their conversations are sessions and call sources as agy's own are, and
+`Dirs`, `Found` and Memory's listed-conversation reader take them from the
+same `agySessionDirs`/`agyDataDirs` path (sevenqcx, #8547,
+`TestCindyIsolatedAgySessions`). Each account's conversation ids have a
+stable `cindy-<path hash>-` prefix, and agy parent links are folded inside
+one data folder alone, so equal ids or a parent id from another account
+stay separate (`TestCindyIsolatedAgyAccountsKeepParentsAndIDsApart`).
+Calls carry the prefixed session and their transcript path, and Memory
+reads each from that transcript. They are read only and offer no resume,
+since plain `agy --conversation` would open agy's own account rather than
+the isolated one Cindy selected. A sibling Cindy plugin's agy-shaped folder
+is not read.
 agy's calls are also read from the profile T3 Code gives each of its
 Antigravity instances (`t3AgyDirs`): T3 Code runs `agy acp --gemini-dir
 <profile> --app-data-dir antigravity-acp` on the instance's own Google

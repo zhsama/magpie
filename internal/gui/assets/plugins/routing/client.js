@@ -883,11 +883,14 @@ function routingPage(part) {
   // as one node, with nothing to say which asked (jzing.draw on Discord).
   // The stage's nodes say the computer on their small line (whoName,
   // computerOf), where a narrow node's cut name can't lose it.
+  // A Codex turn another app ran (r.agentHost: T3 Code, Claude Code's
+  // Codex plugin) is named by both, "T3 Code · Codex", and is a node apart
+  // from Codex run on its own (#8590).
   function whoName(r) {
     const k = r.callerKey && (callerKeys.find((x) => x.id === r.callerKey)?.name || r.callerKeyName);
-    if (!k) return agentName(r.agent);
-    const ag = agentOf(r.agent);
-    return ag?.name && ag.name !== k ? `${ag.name} · ${k}` : k;
+    const ag = r.agentHost ? `${agentName(r.agentHost)} · ${agentName(r.agent)}` : agentOf(r.agent)?.name;
+    if (!k) return ag || agentName(r.agent);
+    return ag && ag !== k ? `${ag} · ${k}` : k;
   }
   // A request a proxy passed on (r.clientFwd: magpie in a cluster behind
   // an ingress, which every client reached it through, named by the
@@ -907,11 +910,11 @@ function routingPage(part) {
   // name gives the computer's name, or what the proxy reported
   const callerLines = (r) => {
     const c = callerName(r), a = agentName(r.agent);
-    return [...(c === a || c.startsWith(a + " · ") ? [c] : [c, a]), ...(r.clientFwd ? [proxyReported(r)] : r.client && r.clientName ? [r.client] : [])];
+    return [...(r.agentHost || c === a || c.startsWith(a + " · ") ? [c] : [c, a]), ...(r.clientFwd ? [proxyReported(r)] : r.client && r.clientName ? [r.client] : [])];
   };
   // one proxy's clients each their own; a proxy's word never joins a
   // computer that reached magpie itself (the "\u0003")
-  const srcOf = (r) => (r.callerKey ? r.agent + "\u0001" + r.callerKey : r.agent) + (r.client ? "\u0002" + (r.clientFwd ? "\u0003" + r.clientFwd : r.client) : "");
+  const srcOf = (r) => (r.callerKey ? r.agent + "\u0001" + r.callerKey : r.agent) + (r.client ? "\u0002" + (r.clientFwd ? "\u0003" + r.clientFwd : r.client) : "") + (r.agentHost ? "\u0004" + r.agentHost : "");
   // userShown is an account of provider as the user named it in magpie
   // (provider.AccountNames, #1515), else as its plugin's usage names it
   // (accountUsers, #4416), else as its vendor names it. The name
@@ -11507,7 +11510,7 @@ function routingPage(part) {
     const ps = groups?.pools || [];
     pHead.hidden = pList.hidden = !ps.length;
     pHead.replaceChildren(el("span", "label", t("Several accounts or keys")), el("span", "grow"), el("span", "note", t("each provider routes over its own")));
-    pList.replaceChildren(...ps.map((p) => {
+    pList.replaceChildren(...ps.map((p, poolIndex) => {
       const row = el("div", "rt-pool");
       row.dataset.provider = p.provider;
       const nm = el("div", "nm");
@@ -11518,16 +11521,38 @@ function routingPage(part) {
       const set = async (what, body, ok) => {
         try { await api("provider/" + what, body); status(ok, "ok"); groups = groupsFrom(await api("groups")); load(); } catch (e) { status(e.message, "err"); }
       };
-      const lab = (s, c) => { const w = el("span", "lab"); w.append(el("small", "", s), c); return w; };
+      let hintIndex = 0;
+      // the settings hint card: an option pointed at or focused is explained, never saved
+      const lab = (s, c, words) => {
+        const w = el("span", "lab"), hintRow = el("div", "hint-row"), txt = el("div", "txt");
+        c.setAttribute("aria-label", s);
+        segsSay(c, words);
+        txt.append(c);
+        const buttons = [...c.querySelectorAll(".opt")];
+        const hints = buttons.map((b, i) => {
+          const hint = el("small", "expl", words[i]);
+          hint.id = "rt-pool-hint-" + poolIndex + "-" + hintIndex++;
+          b.setAttribute("aria-describedby", hint.id);
+          txt.append(hint);
+          return hint;
+        });
+        const selected = () => buttons.forEach((b, i) => { hints[i].hidden = !b.classList.contains("on"); });
+        selected();
+        c.addEventListener("click", selected);
+        hintRow.append(txt);
+        w.append(el("small", "", s), hintRow);
+        return w;
+      };
       // by weight: each key's or account's share (#841), set beside it in the provider's editor
       const opts = withJS([...ROUTE_OPTS, ["weight", "By weight"]], p.routing);
+      const routeWords = new Map(routingsOf(p).map((r) => [r[0], ROUTINGS.includes(r) ? t(r[2]) : r[2]]));
+      if (p.kind === "key") routeWords.set("", t(KEYS_SMART));
       ctl.append(
-        lab(t("Routing"), routingSegs(opts.map(([id, n, js]) => [id, t(n), , js]), p.routing || "", (v) => set("route", { id: p.provider, routing: v }, t("{name}: {routing}", { name: p.name, routing: t(opts.find(([id]) => id === v)[1]) })))),
-        lab(t("Stays"), segs(AFF_OPTS.map(([id, n]) => [id, t(n)]), p.affinity || "", (v) => set("affinity", { id: p.provider, affinity: v }, t("{name}: {routing}", { name: p.name, routing: t(AFF_OPTS.find(([id]) => id === v)[1]) })))));
+        lab(t("Routing"), routingSegs(opts.map(([id, n, js]) => [id, t(n), , js]), p.routing || "", (v) => set("route", { id: p.provider, routing: v }, t("{name}: {routing}", { name: p.name, routing: t(opts.find(([id]) => id === v)[1]) }))), opts.map(([id]) => routeWords.get(id))),
+        lab(t("Stays"), segs(AFF_OPTS.map(([id, n]) => [id, t(n)]), p.affinity || "", (v) => set("affinity", { id: p.provider, affinity: v }, t("{name}: {routing}", { name: p.name, routing: t(AFF_OPTS.find(([id]) => id === v)[1]) }))), AFF_OPTS.map(([id]) => t(AFF_HINT[id]))));
       if (sinkable(p.routing || "")) {
-        const k = lab(t("Rate limited"), segs(SINK_OPTS.map(([id, n]) => [id, t(n)]), p.sink ? "sink" : "", (v) => set("sink", { id: p.provider, sink: v === "sink" }, t("{name}: {routing}", { name: p.name, routing: t(SINK_OPTS.find(([id]) => id === v)[1]) }))));
+        const k = lab(t("Rate limited"), segs(SINK_OPTS.map(([id, n]) => [id, t(n)]), p.sink ? "sink" : "", (v) => set("sink", { id: p.provider, sink: v === "sink" }, t("{name}: {routing}", { name: p.name, routing: t(SINK_OPTS.find(([id]) => id === v)[1]) }))), SINK_OPTS.map(([id]) => t(SINK_HINT[id])));
         k.classList.add("sink-pick");
-        k.title = t(SINK_HINT[p.sink ? "sink" : ""]);
         ctl.append(k);
       }
       row.append(nm, ctl);

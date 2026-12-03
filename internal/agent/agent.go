@@ -120,12 +120,21 @@ type Field struct {
 	// ("model" for Claude Code's tiers and subagents): a profile's details
 	// say so, and Drift reads the field as on that one's model (#1050).
 	Follows string
+	// CLI fields are set with `magpie <agent> <key> <value>` and carried by
+	// a profile sync, but no picker on the Agents page draws them (Pi's
+	// compat knobs, pi_compat.go).
+	CLI bool
 	// Own fields are the user's own settings of the agent's, never
 	// magpie's wiring (Claude Code's permission mode): magpie writes one
 	// only when the user picks it, so Disconnect, Reapply and a restore
 	// leave it as it is, and a profile neither keeps nor writes it. A
 	// value the user then sets in the agent itself stays theirs.
 	Own bool
+	// OwnValue says a value of a field that is otherwise magpie's wiring
+	// is the user's own (one of their own models for Pi's subagents,
+	// #8551): Apply doesn't record it as magpie's, and Disconnect and
+	// Reapply leave it as it is
+	OwnValue func(string) bool
 	// Setting is what a plugin's agent says of an Own field of its own
 	// (agentplug.Setting): its row's words, kind and default, which the
 	// GUI draws in the agent's Settings box; nil for any other field
@@ -135,6 +144,12 @@ type Field struct {
 	// to" moves a connected Codex from one wiring to the other, where Set
 	// alone only says which one the next connect takes.
 	Rewire func(string) error
+}
+
+// owns says v is the user's own in f: f is Own, or v is a value OwnValue
+// takes for theirs.
+func (f Field) owns(v string) bool {
+	return f.Own || f.OwnValue != nil && f.OwnValue(v)
 }
 
 // Agent is one supported coding agent.
