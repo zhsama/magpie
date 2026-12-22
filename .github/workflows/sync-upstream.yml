@@ -1,15 +1,11 @@
 name: Sync upstream
 
-# Merges yetone/magpie's latest version tag into this fork's main, checks what the fork
-# keeps (.github/fork-check.sh), pushes, and releases the fork at upstream's
-# latest version when it isn't out yet (release-fork.yml, in this run: its
-# failure fails the run, and a second sync waits for it). When the merge or
-# the check fails, nothing is pushed and the run's summary says what to do.
+# Merge upstream main, verify the fork's privacy changes and release that exact commit.
+# A failed release can be retried even when upstream hasn't moved.
 
 on:
   schedule:
-    # Monday at 09:17 in Japan.
-    - cron: "17 0 * * 1"
+    - cron: "37 1,7,13,19 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +17,7 @@ concurrency:
 
 jobs:
   sync:
+    if: github.repository == 'zhsama/magpie' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       updated: ${{ steps.merge.outputs.updated }}
@@ -39,29 +36,27 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/yetone/magpie.git
-          tag=$(git ls-remote --tags --refs upstream 'v*' \
-            | awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {print $3}' \
-            | sort -V | tail -1)
-          [[ -n "$tag" ]]
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          git fetch --no-tags upstream "refs/tags/$tag"
-          target=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git fetch --no-tags upstream refs/heads/main
+          target=$(git rev-parse FETCH_HEAD)
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "Upstream main: $target" | tee -a "$GITHUB_STEP_SUMMARY"
           base=$(git rev-parse HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git merge-base --is-ancestor "$target" HEAD; then
-            echo "$tag is already in main"
+            echo "$target is already in main"
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
             if ! git merge --no-ff --no-commit "$target"; then
               # Rebuild only the docs generator's outputs. A source conflict needs review.
-              indexes=(site/docs-index.sums site/public/llms-full.txt site/public/search/{en,ja,zh}.json)
+              indexes=(site/docs-index.sums site/sitemap-dates.tsv site/public/llms-full.txt site/public/search/{en,ja,zh}.json)
               [[ -n "$(git diff --name-only --diff-filter=U)" ]] || exit 1
               git diff --quiet --diff-filter=U -- . "${indexes[@]/#/:!}" || exit 1
+              git restore --source=HEAD --staged --worktree -- site/sitemap-dates.tsv
               node site/docs-index.mjs
               git add -- "${indexes[@]}"
             fi
-            git commit -m "Merge upstream $tag"
+            git commit -m "Merge upstream main at $target"
             git bundle create "$RUNNER_TEMP/upstream-merge.bundle" HEAD "^$base"
             echo "updated=true" >> "$GITHUB_OUTPUT"
           fi
@@ -85,14 +80,21 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # also when main was current: a release that failed before goes again
-      - name: Is upstream's version out here?
+      - name: Check whether this commit has a release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.merge.outputs.version }}
+          TARGET: ${{ steps.merge.outputs.target }}
+          SHA: ${{ steps.merge.outputs.sha }}
         run: |
           set -euo pipefail
+          # Use the closest version on main only as a label. A tag may lag behind main.
+          git ls-remote --tags --refs upstream 'v*' > "$RUNNER_TEMP/tags"
+          version=$(git rev-list --first-parent "$TARGET" | awk '
+            NR == FNR { if ($2 ~ /^refs\/tags\/v[0-9]+[.][0-9]+[.][0-9]+$/) tags[$1] = substr($2, 12); next }
+            !found && $1 in tags { print tags[$1]; found = 1 }
+          ' "$RUNNER_TEMP/tags" -)
+          VERSION="${version:-0.0.0}-0-g${SHA:0:12}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if out=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
             echo "v$VERSION is out already"
@@ -108,16 +110,16 @@ jobs:
         if: failure() && (steps.merge.outcome == 'failure' || steps.check.outcome == 'failure')
         env:
           MERGE: ${{ steps.merge.outcome }}
-          VERSION: ${{ steps.merge.outputs.version }}
+          TARGET: ${{ steps.merge.outputs.target }}
         run: |
           {
             echo "### Nothing was pushed"
             echo
             conflicts=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
             if [ -n "$conflicts" ]; then
-              echo "Merging upstream v$VERSION conflicts in:"
+              echo "Merging upstream main at $TARGET conflicts in:"
               echo
-              echo "$conflicts" | sed 's/^/- `/; s/$/`/'
+              while IFS= read -r file; do printf '    %s\n' "$file"; done <<<"$conflicts"
             elif [ "$MERGE" = failure ]; then
               echo "The Merge upstream step failed before merging: see its log."
             else
@@ -128,12 +130,8 @@ jobs:
             echo
             echo '```sh'
             echo 'git switch main && git pull'
-            if [ -n "$VERSION" ]; then
-              echo "git fetch --no-tags upstream refs/tags/v$VERSION"
-              echo "git merge --no-ff --no-commit -m 'Merge upstream v$VERSION' FETCH_HEAD"
-            else
-              echo '# Check the failing fetch in the run log before retrying.'
-            fi
+            echo 'git fetch --no-tags upstream main'
+            echo 'git merge --no-ff --no-commit FETCH_HEAD'
             echo '# resolve and git add, then'
             echo '.github/fork-check.sh && git commit --no-edit && git push'
             echo "gh workflow run sync-upstream.yml --repo $GITHUB_REPOSITORY"
