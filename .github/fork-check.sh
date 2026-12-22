@@ -22,14 +22,14 @@ if found 'com\.yetone\.magpie' -- '*.go' 'build/' 'internal/' ':!internal/update
 	echo "fork-check: upstream's bundle ids are back, use com.zhsama.magpie" >&2
 	fail=1
 fi
-if found -E 'phc_[[:alnum:]]{20,}|[.]i[.]posthog[.]com|/api/(plugins|groups)/report|partner-counts[.]json' -- '*.go' 'internal/gui/assets/' 'site/*.js' 'site/public/*.js' ':!*_test.go' ':!site/public/docs/**' ':!site/public/search/**'; then
+if found -E 'phc_[[:alnum:]]{20,}|[.]i[.]posthog[.]com|/api/(plugins|groups|library)/(report|like)|stats[.]InstallID|magpie[.]web|partner-counts[.]json' -- '*.go' 'internal/gui/assets/' 'site/*.js' 'site/public/*.js' ':!*_test.go' ':!site/public/docs/**' ':!site/public/search/**'; then
 	echo "fork-check: vendor usage reporting is back" >&2
 	fail=1
 fi
 [ "$fail" = 0 ]
 
 CGO_ENABLED=0 go build -tags nogui ./...
-go vet -tags nogui ./internal/groupshare/ ./internal/daemon/ ./internal/autostart/
-go test -tags nogui -count=1 ./internal/groupshare/ ./internal/daemon/
+go vet -tags nogui ./internal/groupshare/ ./internal/libshare/ ./internal/daemon/ ./internal/autostart/
+go test -tags nogui -count=1 ./internal/groupshare/ ./internal/libshare/ ./internal/daemon/
 go test -tags nogui -count=1 -run TestDiscoveryDoesNotReportThisInstallation ./internal/gui/
 echo "fork-check: ok"

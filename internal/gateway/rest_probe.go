@@ -147,6 +147,8 @@ func (s *Server) keepProbingRests(ctx context.Context) {
 	restProbes.Lock()
 	restProbes.asking[s] = true
 	restProbes.Unlock()
+	// resume background probes for suspended Azure keys restored from rests.json (#10844)
+	s.requeueSuspendedProbes(time.Now())
 	var asks sync.WaitGroup
 	defer func() {
 		asks.Wait()
@@ -173,6 +175,57 @@ func (s *Server) keepProbingRests(ctx context.Context) {
 			return
 		case <-restProbes.wake:
 		case <-t.C:
+		}
+	}
+}
+
+// requeueSuspendedProbes queues background probes for active suspended
+// Azure rests loaded from rests.json so a restart keeps polling until
+// Azure enables the subscription again (#10844).
+func (s *Server) requeueSuspendedProbes(now time.Time) {
+	loadRests()
+	var due []Rest
+	restingUntil.Lock()
+	for k, until := range restingUntil.m {
+		r := restingUntil.note[k]
+		if !suspendedKept(r) || !until.After(now) || !probeBefore(now.Add(restProbeSteps[0]), until) {
+			continue
+		}
+		r.Key, r.Until = k, until
+		due = append(due, r)
+	}
+	restingUntil.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	ps, err := provider.Stored()
+	if err != nil {
+		return
+	}
+	byKey := map[string]provider.Provider{}
+	for _, p := range ps {
+		if p.Account != nil || p.Off || !p.IsAzure() || !p.ListAsks() {
+			continue
+		}
+		keys := p.KeysOn()
+		if len(keys) == 0 {
+			continue
+		}
+		byKey[p.ID] = p.WithKey(keys[0])
+		for _, k := range keys {
+			byKey[p.ID+"#"+provider.KeyID(k.Key)] = p.WithKey(k)
+		}
+	}
+	for _, r := range due {
+		p, ok := byKey[r.Key]
+		if !ok {
+			continue
+		}
+		restProbes.Lock()
+		_, queued := restProbes.m[r.Key]
+		restProbes.Unlock()
+		if !queued {
+			s.probeLater(p, r, now)
 		}
 	}
 }
@@ -254,7 +307,7 @@ func (s *Server) probed(key string, until time.Time, err error, now time.Time) {
 	delete(restProbes.m, key)
 	restingUntil.Lock()
 	lifted := restingUntil.m[key].Equal(until)
-	ladder := lifted && ladderRest(restingUntil.note[key])
+	ladder := lifted && keptRest(restingUntil.note[key])
 	if lifted {
 		delete(restingUntil.m, key)
 		delete(restingUntil.note, key)
@@ -268,7 +321,7 @@ func (s *Server) probed(key string, until time.Time, err error, now time.Time) {
 		saveRests()
 	}
 	if lifted {
-		log.Printf("gateway: %s answered again; its rest is lifted", key)
+		log.Printf("gateway: %s answered again; its rest is lifted", provider.RestShown(key))
 		unsink(key)
 		s.trace.lifted()
 	}

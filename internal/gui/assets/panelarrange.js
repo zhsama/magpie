@@ -18,7 +18,8 @@ window.panelArrange = function panelArrange(subs) {
   const list = el("div", "pq-alist");
   const seen = new Set();
   const gone = panelPageCut(subs).gone;
-  for (const q of subs) {
+  // a Remote magpie's after this computer's, as the tab draws them
+  for (const q of [...subs].sort(remoteLast)) {
     if (seen.has(q.provider)) continue;
     seen.add(q.provider);
     const page = gone(q.provider), off = page || hidden.has(q.provider);
@@ -71,7 +72,7 @@ async function hidePanelUsage(key, hide, page) {
   };
   again();
   try {
-    const s = await api("usage/arrange", { panelHidden, cardsHidden });
+    const s = await writingPrefs(api("usage/arrange", { panelHidden, cardsHidden }));
     state.settings = { ...state.settings, panelUsageHidden: s.panelUsageHidden || [], usageCardsHidden: s.usageCardsHidden || [] };
   } catch (e) {
     state.settings = prev;

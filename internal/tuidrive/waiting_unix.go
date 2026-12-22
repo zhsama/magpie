@@ -3,13 +3,14 @@
 package tuidrive
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/proc/bare"
 )
 
 // Waiting is what the agent is doing while it has drawn nothing: the
@@ -19,7 +20,7 @@ func (t *Term) Waiting() (cmds []Running, rssKiB int64, ok bool) {
 	if t == nil || t.cmd == nil || t.cmd.Process == nil {
 		return nil, 0, false
 	}
-	out, err := proc.Command("ps", "-A", "-o", "pid=,ppid=,rss=,etime=,command=").Output()
+	out, err := bare.Ask(context.Background(), "ps", "-A", "-o", "pid=,ppid=,rss=,etime=,command=")
 	if err != nil {
 		return nil, 0, false
 	}

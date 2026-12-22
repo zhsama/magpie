@@ -28,6 +28,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -111,6 +113,10 @@ type shim struct {
 	tap *tap
 	env []string
 
+	// statusLine reads the usage Claude Code's status line tells (status.go),
+	// nil with none
+	statusLine *status
+
 	// listed is the file magpie's tool server writes once Claude Code has
 	// listed its tools (mcpListed), "" for a run without it
 	listed string
@@ -127,6 +133,12 @@ type shim struct {
 // request counts against the plan as another client's would, and starts
 // without the interactive mode's cache.
 func Run(args []string) error {
+	// One P, as tuihelper's: the helper relays one Claude Code's terminal,
+	// transcript and tap a read at a time, with nothing to run in
+	// parallel, and on one P a core each read woke idle Ps' threads. On a
+	// test Mac with 18 cores, mid-turn behind a 30fps redraw: 0.77% of a
+	// core and 14-15 threads, on one P 0.40% and 10.
+	runtime.GOMAXPROCS(1)
 	if len(args) < 1 {
 		return errors.New("usage: magpie " + Command + " <claude> [claude -p's arguments]")
 	}
@@ -171,7 +183,7 @@ func Run(args []string) error {
 	if wsl != nil && wsl.Projects != "" {
 		s.projects = wsl.Projects
 	} else if wsl != nil {
-		dir, err := os.MkdirTemp("", "magpie-claude-wsl-")
+		dir, err := os.MkdirTemp("", "claude-wsl-")
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -194,6 +206,14 @@ func Run(args []string) error {
 		s.tap.out, s.tap.sid = s, s.sid
 	}
 	defer s.tap.drop()
+	// a Claude Code in WSL runs its status line there, where the helper's
+	// file and magpie aren't what it names
+	if s.tap != nil && wsl == nil {
+		if exe, err := os.Executable(); err == nil {
+			s.statusLine, args = newStatus(s.tap.dir, exe, args)
+		}
+	}
+	defer s.statusLine.drop()
 	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
@@ -288,7 +308,8 @@ func childEnv(extra ...string) []string {
 		case k == "CLAUDECODE", k == "CLAUDE_CODE_ENTRYPOINT", k == "CLAUDE_CODE_CHILD_SESSION",
 			k == "CLAUDE_CODE_SESSION_ID", k == "CLAUDE_CODE_SESSION_ATTENDED", k == "CLAUDE_CODE_EXECPATH",
 			k == "CLAUDE_PID", k == "CLAUDE_EFFORT", k == "TERM", k == "COLUMNS", k == "LINES",
-			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"), k == WSLEnv, k == GuardEnv:
+			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"),
+			strings.HasPrefix(strings.ToUpper(k), "MAGPIE_"):
 			continue
 		case slices.ContainsFunc(extra, func(x string) bool { return strings.HasPrefix(x, k+"=") }):
 			continue
@@ -409,14 +430,27 @@ func resumeDialog(words string) bool {
 func headingDialog(words, ask string) bool { return dialog.Heading(words, ask) }
 
 // late is why the run ends at its caller's deadline (DeadlineEnv), d
-// after it started: what Claude Code hadn't done by then, and what it
-// last drew.
+// after it started: what Claude Code hadn't done by then, and the rows
+// under its prompt (status), as messageUntaken says them, or that nothing
+// was drawn. Never the screen's words (LastScreen): at a deadline the
+// prompt and the transcript hold the message pasted and the answer under
+// way, and this line, unlike the screen| rows say writes after it, is in
+// the stderr tail the gateway puts into the 502 (#9355, after e07ea01f37).
 func (s *shim) late(d time.Duration) string {
 	doing, _ := s.doing.Load().(string)
 	if doing == "" {
 		doing = "showed no prompt"
 	}
-	return fmt.Sprintf("Claude Code %s in the %s its caller waits for it: %s", doing, d.Round(100*time.Millisecond), s.LastScreen())
+	why := fmt.Sprintf("Claude Code %s in the %s its caller waits for it", doing, d.Round(100*time.Millisecond))
+	if s.Term == nil || strings.TrimSpace(s.Plain()+s.Now()) == "" {
+		// nothing drawn: LastScreen says so, with the bytes read and
+		// why (Undrawn), and holds no one's words
+		return why + ": " + s.LastScreen()
+	}
+	if st := s.status(); st != "" {
+		why += "; under the prompt: " + st
+	}
+	return why
 }
 
 var errUntrusted = errors.New(Untrusted + ", which only its user answers")
@@ -776,10 +810,12 @@ func (s *shim) take(in *inLines) error {
 			s.dropImages()
 			var unpasted *imageUnpasted
 			var cut *messageCut
-			if errors.As(err, &unpasted) || errors.As(err, &cut) {
-				// the prompt holds the path as words: the turn is told
-				// it failed, for the bridge to ask it as claude -p, and
-				// this Claude Code ends with it
+			var untaken *messageUntaken
+			if errors.As(err, &unpasted) || errors.As(err, &cut) || errors.As(err, &untaken) {
+				// the prompt holds the path as words, the message didn't
+				// arrive whole, or it wasn't sent: the turn is told it
+				// failed, for the bridge to ask it as claude -p, and this
+				// Claude Code ends with it
 				s.tell(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": s.sid,
 					"result": Unpastable + err.Error()})
 			}
@@ -1179,8 +1215,12 @@ func (s *shim) dropImages() {
 }
 
 // imagesPrefix names the folders images are written to, the helper's pid
-// after it.
-const imagesPrefix = "magpie-claude-images-"
+// after it. legacyImagesPrefix is the name older releases wrote, still
+// swept by dropLeft.
+const (
+	imagesPrefix       = "claude-images-"
+	legacyImagesPrefix = "magpie-claude-images-"
+)
 
 // imagesLeft is how long an image or tap folder is left before another
 // helper removes it: one killed, as Windows ends a run, can't remove its
@@ -1191,9 +1231,12 @@ const imagesLeft = time.Hour
 // dropLeft removes the image and tap folders helpers left, made over
 // imagesLeft ago.
 func dropLeft() {
-	m, _ := filepath.Glob(filepath.Join(os.TempDir(), imagesPrefix+"*"))
-	t, _ := filepath.Glob(filepath.Join(os.TempDir(), tapPrefix+"*"))
-	for _, d := range append(m, t...) {
+	var dirs []string
+	for _, prefix := range []string{imagesPrefix, legacyImagesPrefix, tapPrefix, legacyTapPrefix} {
+		m, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+		dirs = append(dirs, m...)
+	}
+	for _, d := range dirs {
 		if fi, err := os.Stat(d); err == nil && fi.IsDir() && time.Since(fi.ModTime()) > imagesLeft {
 			_ = os.RemoveAll(d)
 		}
@@ -1203,21 +1246,17 @@ func dropLeft() {
 // pasteable is text as a paste can carry it: no escape that would end the
 // paste early, nor other control characters, its lines ended by \n; and
 // not opening with what Claude Code's prompt takes as a command (/) or a
-// shell line (!), a memory (#) or a background task (&). busy is for a
-// message sent while a turn is going, which Claude Code queues.
-func pasteable(text string, busy bool) string {
+// shell line (!), a memory (#) or a background task (&).
+func pasteable(text string) string {
 	text = pasteClean(text)
-	// After a line break the prompt takes it as words: a space before it
-	// is trimmed, and a zero-width one taken out of the paste. Claude Code
-	// trims a queued message, though, and runs one opening with / as a
-	// command even so, or drops it: that one is marked as the user's
-	// words, as the bridge marks them after a tool's result.
+	// A line break before it is no hold: Claude Code trims the message it
+	// is given, queued or not, and runs one opening with / as a command
+	// even so (2.1.346: "\n/bug" opened its feedback dialog, and the run
+	// went to -p after 45s). So it is marked as the user's words, as the
+	// bridge marks them after a tool's result, whether or not a turn is
+	// going.
 	if t := strings.TrimLeft(text, " \t\n"); t != "" && strings.ContainsRune("/!#&", rune(t[0])) {
-		if busy {
-			text = userMark + t
-		} else {
-			text = "\n" + t
-		}
+		text = userMark + t
 	}
 	return text
 }
@@ -1474,7 +1513,7 @@ func typedWait(n int) time.Duration {
 // the prompt after it (2.1.318).
 func (s *shim) send(pieces []piece) error {
 	s.rowsMu.Lock()
-	before, busy := s.rows, s.busy
+	before := s.rows
 	s.said = []heardRow{} // kept from now on (heard), till send returns
 	s.rowsMu.Unlock()
 	defer s.heardAll()
@@ -1500,7 +1539,7 @@ func (s *shim) send(pieces []piece) error {
 			p.text = strings.Map(noFormat, p.text)
 		}
 		if i == 0 {
-			p.text = pasteable(p.text, busy)
+			p.text = pasteable(p.text)
 		} else {
 			p.text = pasteClean(p.text)
 		}
@@ -1514,7 +1553,8 @@ func (s *shim) send(pieces []piece) error {
 		}
 	}
 	time.Sleep(150 * time.Millisecond)
-	for try := 0; try < 4; try++ {
+	tries, start := sentTries(pasted.Len()), time.Now()
+	for try := 0; try < tries; try++ {
 		if _, err := io.WriteString(s.Term, "\r"); err != nil {
 			return err
 		}
@@ -1531,28 +1571,99 @@ func (s *shim) send(pieces []piece) error {
 				continue
 			case <-by:
 			case <-s.Exited():
-				return fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+				return &messageUntaken{size: pasted.Len(), enters: try + 1, waited: time.Since(start), ended: true, exit: s.Exit()}
 			}
 			break
 		}
 	}
-	return fmt.Errorf("Claude Code did not take the message: %s", s.LastScreen())
+	return &messageUntaken{size: pasted.Len(), enters: tries, waited: time.Since(start), status: s.status()}
 }
 
-var imageShown = lazyre.New(`\[Image #(\d+)\]`)
+// sentTries is how many Enters send presses, sentWait apart, before a
+// message of n bytes is taken as not sent: 15 (45s) and one more for
+// every 24KB, a second for every 8KB. An Enter that lands while Claude
+// Code still takes a paste in is part of it, and a long one is taken in
+// slowly: four Enters, 12s whatever the size, ran out on a 256KB
+// whole-conversation paste Claude Code took in 26-30s on Windows, and on
+// a 7-line one on a slow ARM64 box (#6126). The reporter measured this
+// window let 256KB and 1MB pastes reach the transcript (7-104s); a short
+// turn still ends on its first row.
+func sentTries(n int) int {
+	return 15 + n/(24<<10)
+}
+
+// messageUntaken is a message Claude Code's prompt didn't send: no row of
+// it reached the transcript in the enters send pressed over waited, or
+// Claude Code ended (exit) while it was pasted or sent. The turn is asked
+// again as claude -p (Unpastable), which is sent it whole. It says what
+// happened, never what the screen shows: the prompt there holds the
+// message's own words, which reached the Routing page's error as the
+// end of a 502 (alien_jambob on X, a diff's lines).
+type messageUntaken struct {
+	size   int // the bytes pasted
+	image  bool
+	enters int
+	waited time.Duration
+	ended  bool
+	exit   error
+	status string // the screen's rows under the prompt (status)
+}
+
+func (e *messageUntaken) Error() string {
+	size := fmt.Sprintf("%d KB", (e.size+1023)/1024)
+	if e.ended {
+		what := "a " + size + " message"
+		if e.image {
+			what = "an image"
+		}
+		return fmt.Sprintf("Claude Code ended (%v) while %s was pasted into its prompt", e.exit, what)
+	}
+	why := fmt.Sprintf("Claude Code did not take the message: %s pasted, Enter pressed %d times over %s, and no row of it reached the transcript",
+		size, e.enters, e.waited.Round(time.Second))
+	if e.status != "" {
+		why += "; under the prompt: " + e.status
+	}
+	return why
+}
+
+// status is the rows the screen shows under the prompt's box (prompt),
+// their words one space apart: Claude Code's mode, effort and hints,
+// never the prompt's own words. "" with no box drawn.
+func (s *shim) status() string {
+	rows := strings.Split(s.Now(), "\n")
+	for i := len(rows) - 1; i >= 0; i-- {
+		if promptRule.MatchString(rows[i]) {
+			return strings.Join(strings.Fields(strings.Join(rows[i+1:], " ")), " ")
+		}
+	}
+	return ""
+}
+
+// imageShown is Claude Code's mark of an image it took, as a screen may
+// show it wrapped (wrapped).
+var imageShown = lazyre.New(wrapped("[Image #") + markDigits + `\n?\]`)
+
+// markDigits is a mark's number (markNumber), a row's end anywhere in it.
+const markDigits = `\n?(\d(?:\n?\d)*)`
+
+// markNumber is the number markDigits matched.
+func markNumber(m string) int {
+	n, _ := strconv.Atoi(strings.ReplaceAll(m, "\n", ""))
+	return n
+}
 
 // promptRule is a row of the rules Claude Code draws over and under its
 // prompt.
 var promptRule = lazyre.New(`^\s*─{20,}\s*$`)
 
-// prompt is the prompt as the screen shows it, its words one space apart:
-// the rows between the screen's last two rules, "" with no such rows. A
-// prompt grown past a row is drawn again only where it changed, the cells
-// already right skipped by a move of the cursor: what was drawn since a
-// paste (plain) held "3" of the "[Image #33]" it took, and "[Pasted t xt
-// #16" of a paste taken before (#5654, Claude Code 2.1.319). Its words
-// wrap where the row ends, so a mark can start on one row and end on the
-// next.
+// prompt is the prompt as the screen shows it (screenText): the rows
+// between the screen's last two rules, a line break between two, "" with
+// no such rows. A prompt grown past a row is drawn again only where it
+// changed, the cells already right skipped by a move of the cursor: what
+// was drawn since a paste (plain) held "3" of the "[Image #33]" it took,
+// and "[Pasted t xt #16" of a paste taken before (#5654, Claude Code
+// 2.1.319). Its words wrap where the row ends, so words and a mark can
+// start on one row and end on the next (wrapped).
 func (s *shim) prompt() string {
 	rows := strings.Split(s.Now(), "\n")
 	end := -1
@@ -1564,9 +1675,111 @@ func (s *shim) prompt() string {
 			end = i
 			continue
 		}
-		return strings.Join(strings.Fields(strings.Join(rows[i+1:end], " ")), " ")
+		return screenText(strings.Join(rows[i+1:end], "\n"))
 	}
 	return ""
+}
+
+// screenText is text a screen shows with each run of white space made
+// one: a line break where the run holds one, a row's end ("\r" too: what
+// is drawn goes back to a row's start with it), and a space where it
+// doesn't. A row's end and a space are kept apart: words with no space
+// for a row's width wrap in the middle (Chinese, Japanese and Korean
+// written without spaces, a mark's "[Ima" and "ge #1]"), so a row's end
+// says nothing of a space there, while a space inside a row is one
+// (#11113).
+func screenText(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	white, row := false, false
+	for i, r := range text {
+		if unicode.IsSpace(r) {
+			if !white {
+				white, row = true, false
+			}
+			row = row || r == '\n' || r == '\r'
+			continue
+		}
+		if white && b.Len() > 0 {
+			if row {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		white = false
+		_, n := utf8.DecodeRuneInString(text[i:])
+		b.WriteString(text[i : i+n])
+	}
+	return b.String()
+}
+
+// wrapped is the pattern of a mark's words as a screen shows them
+// (screenText): a row may end between any two of their characters, and a
+// space of theirs is a space or a row's end, as a row ending on one
+// doesn't draw it.
+func wrapped(words string) string {
+	var b strings.Builder
+	space := true
+	for _, r := range words {
+		if unicode.IsSpace(r) {
+			b.WriteString(`[ \n]`)
+			space = true
+			continue
+		}
+		if !space {
+			b.WriteString(`\n?`)
+		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
+		space = false
+	}
+	return b.String()
+}
+
+// wordsAt is where words (a space between two) end when text
+// (screenText's) shows them from i, -1 where it doesn't: as wrapped
+// matches, a row's end in text may come between any two of their
+// characters, and stands for a space of theirs.
+func wordsAt(text string, i int, words string) int {
+	for j := 0; j < len(words); {
+		if i >= len(text) {
+			return -1
+		}
+		switch {
+		case words[j] == ' ' && (text[i] == ' ' || text[i] == '\n'):
+			i, j = i+1, j+1
+		case text[i] == '\n' && words[j] != ' ':
+			i++
+		default:
+			r, n := utf8.DecodeRuneInString(words[j:])
+			t, m := utf8.DecodeRuneInString(text[i:])
+			if r != t || n != m {
+				return -1
+			}
+			i, j = i+m, j+n
+		}
+	}
+	return i
+}
+
+// wordsIn says whether text (screenText's) shows words (wordsAt), ending
+// it when end is set. No words are nowhere.
+func wordsIn(text, words string, end bool) bool {
+	if words == "" {
+		return false
+	}
+	first, size := utf8.DecodeRuneInString(words)
+	for at := 0; at < len(text); {
+		k := strings.IndexRune(text[at:], first)
+		if k < 0 {
+			return false
+		}
+		if e := wordsAt(text, at+k, words); e >= 0 && (!end || e == len(text)) {
+			return true
+		}
+		at += k + size
+	}
+	return false
 }
 
 // lastMark is the number of the mark re matches at the end of the prompt
@@ -1577,12 +1790,12 @@ func lastMark(re *lazyre.RE, prompt string) int {
 	if len(m) == 0 || m[len(m)-1][1] != len(prompt) {
 		return 0
 	}
-	n, _ := strconv.Atoi(prompt[m[len(m)-1][2]:m[len(m)-1][3]])
-	return n
+	return markNumber(prompt[m[len(m)-1][2]:m[len(m)-1][3]])
 }
 
-// textLast is Claude Code's whole mark of a long paste.
-var textLast = lazyre.New(`\[Pasted text #(\d+) \+\d+ lines\]`)
+// textLast is Claude Code's whole mark of a long paste, as a screen may
+// show it wrapped (wrapped).
+var textLast = lazyre.New(wrapped("[Pasted text #") + markDigits + `[ \n]\+\n?\d(?:\n?\d)*[ \n]` + wrapped("lines]"))
 
 // path is where Claude Code reads a file of the helper's at path: one in
 // WSL under the distro's mount of the drive.
@@ -1614,7 +1827,7 @@ func (s *shim) pasteImage(path string, after int) (int, error) {
 		case <-by:
 			return 0, &imageUnpasted{s.LastScreen()}
 		case <-s.Exited():
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+			return 0, &messageUntaken{image: true, ended: true, exit: s.Exit()}
 		}
 	}
 }
@@ -1665,8 +1878,8 @@ func (e *imageUnpasted) Error() string {
 // past after: drawn since the paste, or ending the prompt as the screen
 // shows it (prompt). 0 while it shows none.
 func (s *shim) imageTaken(after int) int {
-	for _, m := range imageShown.FindAllStringSubmatch(s.Plain(), -1) {
-		if n, _ := strconv.Atoi(m[1]); n > after {
+	for _, m := range imageShown.FindAllStringSubmatch(screenText(s.Plain()), -1) {
+		if n := markNumber(m[1]); n > after {
 			return n
 		}
 	}
@@ -1683,7 +1896,9 @@ func shownWait(n int) time.Duration {
 	return pasteWait + time.Duration(n/(64<<10))*time.Second
 }
 
-var textShown = lazyre.New(`\[Pasted text #(\d+)`)
+// textShown is the start of Claude Code's mark of a long paste, as a
+// screen may show it wrapped (wrapped).
+var textShown = lazyre.New(wrapped("[Pasted text #") + markDigits)
 
 // shown waits for the prompt to show pasted text: its last words, or
 // Claude Code's "[Pasted text #<n>" for a long one, numbered past after,
@@ -1714,31 +1929,32 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 		case <-shownBy:
 			return after, nil
 		case <-s.Exited():
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+			return 0, &messageUntaken{size: len(text), ended: true, exit: s.Exit()}
 		}
 	}
 }
 
 // textTaken says whether the prompt shows pasted words taken: a "[Pasted
 // text #<n>" numbered past after, or the words' last, tail, drawn since
-// the paste or ending the prompt as the screen shows it (prompt). It is
-// the number shown, or after where the words show as themselves.
+// the paste or ending the prompt as the screen shows it (prompt), a row's
+// end anywhere in them (wordsIn). It is the number shown, or after where
+// the words show as themselves.
 func (s *shim) textTaken(tail string, after int) (int, bool) {
-	p := s.Plain()
+	p := screenText(s.Plain())
 	for _, m := range textShown.FindAllStringSubmatch(p, -1) {
-		if n, _ := strconv.Atoi(m[1]); n > after {
+		if n := markNumber(m[1]); n > after {
 			return n, true
 		}
 	}
 	words := strings.Join(strings.Fields(tail), " ")
-	if words != "" && strings.Contains(strings.Join(strings.Fields(p), " "), words) {
+	if wordsIn(p, words, false) {
 		return after, true
 	}
 	on := s.prompt()
 	if n := lastMark(textLast, on); n > after {
 		return n, true
 	}
-	if words != "" && strings.HasSuffix(on, words) {
+	if wordsIn(on, words, true) {
 		return after, true
 	}
 	return 0, false
@@ -1817,6 +2033,10 @@ func (s *shim) tail(from int64) {
 		}
 		t.quiet()
 		s.tap.read()
+		if s.tap == nil || !s.tap.on {
+			// a tapped reply's stream tells its usage
+			s.statusLine.read(s)
+		}
 		wait := 50 * time.Millisecond
 		if s.tap != nil && s.tap.going(false) {
 			wait = tapPoll
@@ -1849,7 +2069,7 @@ func (s *shim) turnOver() {
 // one, where -p skipped them all.
 func interactiveArgs(pargs []string) []string {
 	var out []string
-	allowed := []string{"mcp__magpie"}
+	allowed := []string{"mcp__" + MCPServer}
 	for i := 0; i < len(pargs); i++ {
 		a := pargs[i]
 		switch a {

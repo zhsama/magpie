@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
@@ -27,8 +28,7 @@ func claudeRefuses(t *testing.T, calls string, toks ...string) {
 	}
 	script := `#!/bin/sh
 case "$1" in auth) exit 1;; esac
-creds="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
-while read -r line; do
+` + fakeClaudeCreds + `while read -r line; do
   tok=$(grep -o 'tok-[a-z]*' "$creds" | head -1)
   echo "$tok" >> '` + calls + `'
   if ` + refused + `; then
@@ -187,22 +187,39 @@ func TestClaudeCodeNotLoggedInIsNotAskedAgain(t *testing.T) {
 
 // Claude Code's own word for a moment's failure of its sign-in check,
 // told as authentication_failed too, is a moment's: the account is asked
-// again after a pause, as before, and kept.
+// again after a pause, as before, and kept. So it is with a 5-hour window
+// kept for the account, as Claude Code tells one on every answer: its
+// reply says the window's reset (limitHeaders), which is when the window
+// renews, not when to try again (#8824: red in every full run, after an
+// earlier test's answer on a@example.com had kept one).
 func TestClaudeCodeTemporaryAuthErrorIsAskedAgain(t *testing.T) {
-	claudeMadeFirst(t, false)
-	claudeAlone(t)
-	calls := filepath.Join(t.TempDir(), "calls")
-	claudeSaysAuth(t, calls, "authentication_failed", "Authentication error · This may be a temporary network issue, please try again")
-	s := New()
-	t.Cleanup(s.subscription.abortAll)
-	if rec := askClaudeModel(s, "first"); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "sign in") {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if b, _ := os.ReadFile(calls); strings.Count(string(b), "turn\n") < 2 {
-		t.Fatalf("a moment's failure not asked again: %s", b)
-	}
-	if r := lastRoute(s); r.Tries[0].Fail == failAuth {
-		t.Fatalf("told as the sign-in: %+v", r.Tries)
+	for _, kept := range []string{"none", "allowed", "allowed_warning", "no status"} {
+		t.Run(kept, func(t *testing.T) {
+			claudeMadeFirst(t, false)
+			claudeAlone(t)
+			provider.ForgetClaudeLimitsForTest("a@example.com")
+			t.Cleanup(func() { provider.ForgetClaudeLimitsForTest("a@example.com") })
+			if kept != "none" {
+				status := kept
+				if kept == "no status" {
+					status = ""
+				}
+				provider.NoteClaudeLimits("a@example.com", []provider.ClaudeLimit{{Kind: "five_hour", Used: 0.1, ResetsAt: time.Now().Add(3 * time.Hour).Unix(), Status: status}})
+			}
+			calls := filepath.Join(t.TempDir(), "calls")
+			claudeSaysAuth(t, calls, "authentication_failed", "Authentication error · This may be a temporary network issue, please try again")
+			s := New()
+			t.Cleanup(s.subscription.abortAll)
+			if rec := askClaudeModel(s, "first"); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "sign in") {
+				t.Fatalf("%d %s", rec.Code, rec.Body.String())
+			}
+			if b, _ := os.ReadFile(calls); strings.Count(string(b), "turn\n") < 2 {
+				t.Fatalf("a moment's failure not asked again: %s; tries %+v", b, lastRoute(s).Tries)
+			}
+			if r := lastRoute(s); r.Tries[0].Fail == failAuth {
+				t.Fatalf("told as the sign-in: %+v", r.Tries)
+			}
+		})
 	}
 }
 
@@ -234,4 +251,64 @@ func TestSignInWordsFromAnotherVendorRest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// k0255947 on X, after v0.1.6886: the account Claude Code itself holds,
+// as one signed in through magpie while Claude Code had none is, said
+// "sign in again" for good after one refresh failed for the moment. Its
+// refusal is held a while, then one request runs on it again; that turn
+// going through clears it, so the requests after aren't refused between
+// tries.
+func TestClaudeOwnRefusalAfterAFailedRefreshServesAgain(t *testing.T) {
+	claudeMadeFirst(t, false)
+	claudeAlone(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	claudeRefuses(t, calls, "tok-a")
+	s := New()
+	t.Cleanup(s.subscription.abortAll)
+	if rec := askClaudeModel(s, "first"); rec.Code == 200 {
+		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := askClaudeModel(s, "second"); rec.Code == 200 || !strings.Contains(rec.Body.String(), "sign in again") {
+		t.Fatalf("second, held off: %d %s", rec.Code, rec.Body.String())
+	}
+	if b, _ := os.ReadFile(calls); strings.Count(string(b), "tok-a\n") != 1 {
+		t.Fatalf("run again at once after the refusal: %s", b)
+	}
+	// Claude Code's refresh works again, and the try is due
+	claudeRefuses(t, calls, "tok-none")
+	loginFile := filepath.Join(filepath.Dir(provider.Path()), "logins.json")
+	edit := func(f func(l map[string]any)) {
+		var logins []map[string]any
+		raw, _ := os.ReadFile(loginFile)
+		if err := json.Unmarshal(raw, &logins); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range logins {
+			if l["user"] == "a@example.com" {
+				f(l)
+			}
+		}
+		if err := os.WriteFile(loginFile, mustJSON(logins), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tried := false
+	edit(func(l map[string]any) {
+		tried = l["retryAt"] != nil
+		l["retryAt"] = time.Now().Add(-time.Second).UTC()
+	})
+	if !tried {
+		t.Fatal("the refusal has no try to come")
+	}
+	for _, text := range []string{"third", "fourth"} {
+		if rec := askClaudeModel(s, text); rec.Code != 200 || !strings.Contains(rec.Body.String(), "healthy account") {
+			t.Fatalf("%s: %d %s", text, rec.Code, rec.Body.String())
+		}
+	}
+	edit(func(l map[string]any) {
+		if l["lapsed"] != nil || l["retryAt"] != nil {
+			t.Errorf("worked, refusal kept: %v", l)
+		}
+	})
 }

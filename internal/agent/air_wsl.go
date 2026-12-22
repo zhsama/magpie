@@ -90,7 +90,9 @@ func (w airWSL) ours(acp string) bool {
 
 // provider is magpie's provider as the distro reaches the gateway.
 func (w airWSL) provider(id string) func() any {
-	return openCodeKept(w.cfg, func() any { return magpieProviderJSONAt("opencode", id, w.d.base()) })
+	return openCodeKept(w.cfg, openCodeFollowed(w.cfg, func(api string) any {
+		return magpieProviderJSONOn("opencode", id, w.d.base(), api)
+	}))
 }
 
 // put writes the distro's OpenCode config for model v and its entry.
@@ -124,12 +126,19 @@ func airWSLPut(acp, id, v string) {
 
 // airWSLSync keeps each distro's provider at the address and key the
 // distro reaches the gateway with now (it changes with a restart under
-// NAT), and gives a distro found since its entry, once: an entry the
-// user took out, whose config is still there, stays out.
+// NAT), its entry's command on the OpenCode the distro has now when the
+// one it named is gone, and gives a distro found since its entry, once:
+// an entry the user took out, whose config is still there, stays out.
 func airWSLSync(acp, id string, model func() string) {
 	for _, w := range airWSLs() {
 		switch {
 		case w.ours(acp):
+			// an OpenCode gone from the distro, with one found there now
+			if cur, _ := edit.GetJSON(acp, w.entry+".command"); w.bin != "opencode" && cur != w.bin && airGone(cur) {
+				if err := edit.SetJSON(acp, edit.KV{Path: w.entry + ".command", Value: w.bin}); err != nil {
+					log.Printf("Air's Magpie agent for WSL %s: %v", w.d.Name, err)
+				}
+			}
 			if err := syncJSONInOrder(w.cfg, "provider."+magpieID, w.provider(id)); err != nil {
 				log.Printf("Air's Magpie agent for WSL %s: %v", w.d.Name, err)
 			}

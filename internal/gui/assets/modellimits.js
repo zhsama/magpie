@@ -7,6 +7,10 @@
 // imports this when it draws a model's row, so it weighs nothing on the core.
 // Its own system prompt (liucl on X) is staged as modelPrefs[id].system,
 // in a box shown at the row's end (app.css's order), before unsaved.
+// Its own note (lixiaoshuang15 on X), one line shown under its name in
+// Claude Desktop's model menu and sent nowhere else, is staged as
+// modelPrefs[id].note, under an Advanced fold of its own after the system
+// prompt, open while it has one: few set it, so the row stays light.
 window.modelLimitsFill = function (at, m, p, changed) {
   const id = m.id;
   return [...[
@@ -41,7 +45,7 @@ window.modelLimitsFill = function (at, m, p, changed) {
     at.append(box);
     const again = () => { if (document.activeElement !== i) i.value = shownOf(); i.placeholder = placeholder(); };
     return { i, own, again, saved: () => saved?.[id] || 0 };
-  }), modelSystemFill(at, m, changed), ...modelSpeedFill(at, m, changed), ...modelUpstreamFill(at, m, p, changed), ...modelListFill(at, m, changed)];
+  }), modelSystemFill(at, m, changed), ...modelSpeedFill(at, m, changed), ...modelEffortByFill(at, m, changed), ...modelUpstreamFill(at, m, p, changed), modelNoteFill(at, m, changed), ...modelListFill(at, m, changed)];
 };
 
 // Its upstream at OpenRouter (weir2009 on X): the provider of OpenRouter's
@@ -115,7 +119,9 @@ function modelListFill(at, m, changed) {
   const id = m.id, prefs = draft.modelPrefs = draft.modelPrefs || {};
   const pref = () => prefs[id] = prefs[id] || {};
   const saved = m.override ? m.efforts || [] : [];
-  const listed = m.override ? m.listedEfforts || [] : m.efforts || [];
+  // Persistent, which a list gives GPT-6.3 Astra on Responses, isn't one
+  // to set here: ticking the list's own levels sets nothing
+  const listed = (m.override ? m.listedEfforts || [] : m.efforts || []).filter((l) => LIST_LEVELS.includes(l));
   const levelsNow = () => prefs[id]?.override ?? saved;
   const fastNow = () => prefs[id]?.fastOffered ?? !!m.fastOffered;
   const d = el("details", "mmore adv-fold");
@@ -171,7 +177,9 @@ function modelSpeedFill(at, m, changed) {
   const items = [["", t("Standard speed")], ["priority", t("Fast")]];
   if (m.canUltra || own() === "ultrafast") items.push(["ultrafast", t("Ultrafast")]);
   const box = el("div", "mspeed");
-  box.title = t("Sent at this speed with every request for {id} from an agent with no fast pick of its own; where an account has no Ultrafast it goes fast", { id });
+  // a Claude account's fast mode is billed as extra usage (k0255947 on X)
+  box.title = m.fastExtra ? t("Sent at this speed with every request for {id} from an agent with no fast pick of its own. Fast is quicker, at a higher price, billed by Anthropic as extra usage", { id })
+    : t("Sent at this speed with every request for {id} from an agent with no fast pick of its own; where an account has no Ultrafast it goes fast", { id });
   const draw = () => { box.replaceChildren(segs(items, own(), (v) => stage(v))); };
   const stage = (v) => {
     const x = prefs[id] = prefs[id] || {};
@@ -183,6 +191,75 @@ function modelSpeedFill(at, m, changed) {
   // the reset's call: empty is the standard speed
   const i = { value: "", onchange: () => { stage(""); draw(); } };
   return [{ i, own, again: () => draw(), saved: () => m.tier || 0 }];
+}
+
+// Its reasoning picked per turn (GoldenLoaf12h on X): a decision model
+// rates each turn as it begins, as a routing group's whose effort is
+// picked per turn does, and the model is asked for that level, staged as
+// modelPrefs[id].effortBy. Offered where the model reasons and a decision
+// model is set up; empty is the agent's own level. The decision models
+// are the server's list, the one a routing group's pickers offer
+// (providers.deciders, provider.PickerDeciders): a list made here from
+// each provider's own models left out a Jev the groups offered
+// (GoldenLoaf12h on X).
+function modelEffortByFill(at, m, changed) {
+  const id = m.id, prefs = draft.modelPrefs = draft.modelPrefs || {};
+  const own = () => (prefs[id]?.effortBy ?? m.effortBy) || "";
+  const deciders = (providers.deciders || []).filter((d) => typeof d?.id === "string" && d.id.startsWith(d.provider + "/"))
+    .map((d) => ({ v: d.id, name: d.id.slice(d.provider.length + 1), literalName: true, note: d.providerName || d.provider }));
+  if (!own() && (!m.efforts?.length || !deciders.length)) return [];
+  const box = el("div", "msame meffortby");
+  const b = el("button", "sess-pick");
+  b.type = "button";
+  menuOpener(b);
+  b.setAttribute("aria-label", t("Effort"));
+  box.title = t("How hard {id} reasons: the level the agent asks for, or one a decision model picks as each turn begins, where the agent asks for reasoning", { id });
+  const draw = () => {
+    const v = own();
+    b.classList.toggle("set", !!v);
+    b.replaceChildren(el("span", "", v ? deciders.find((x) => x.v === v)?.name || v : t("Agent's")), svg(CHEV, 11, 1.6));
+  };
+  const stage = (v) => {
+    const x = prefs[id] = prefs[id] || {};
+    if (v === (m.effortBy || "")) delete x.effortBy; else x.effortBy = v;
+    draw();
+    changed();
+  };
+  b.onclick = (e) => {
+    e.stopPropagation();
+    if (b.classList.contains("open")) return closeProtoMenu();
+    const opts = [{ v: "", name: "Agent's", note: "" }, ...deciders];
+    if (own() && !deciders.some((x) => x.v === own())) opts.push({ v: own(), name: own(), literalName: true, note: "" });
+    openProtoMenu(b, opts, own(), stage, "Decided by", "mpick-menu", "left");
+  };
+  draw();
+  box.append(el("span", "", t("Effort")), b);
+  at.append(box);
+  // the reset's call: empty is the agent's
+  return [{ i: { value: "", onchange: () => stage("") }, own: () => own() || 0, again: draw, saved: () => m.effortBy || 0 }];
+}
+
+// one line: its spaces and breaks are one space each, as the server keeps it
+function modelNoteFill(at, m, changed) {
+  const id = m.id, prefs = draft.modelPrefs = draft.modelPrefs || {};
+  const own = () => (prefs[id]?.note ?? m.note) || 0;
+  const box = el("label", "msame mnote");
+  const i = input(own() || "", t("Shown in Claude Desktop’s model menu"));
+  i.maxLength = 160;
+  box.title = t("Shown under {id} in Claude Desktop’s model menu, before what magpie says of it, from Desktop’s next start; never sent to a model", { id });
+  i.oninput = i.onchange = () => {
+    const v = i.value.split(/\s+/).filter(Boolean).join(" "), x = prefs[id] = prefs[id] || {};
+    if (v === (m.note || "")) delete x.note; else x.note = v;
+    changed();
+  };
+  let was = "";
+  i.onfocus = () => { was = i.value; };
+  i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") i.blur(); else if (e.key === "Escape") { i.value = was; i.onchange(); i.blur(); } };
+  box.append(el("span", "", t("Note")), i);
+  const [d] = advFold({ cls: "madv", open: !!m.note, inner: false });
+  d.append(box);
+  at.append(d);
+  return { i, own, again: () => { if (document.activeElement !== i) i.value = own() || ""; }, saved: () => m.note || 0 };
 }
 
 function modelSystemFill(at, m, changed) {

@@ -35,9 +35,9 @@ func TestDiscoveryDoesNotReportThisInstallation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil || rec.Code != http.StatusOK || board.Plugins == nil || board.Servers == nil || len(board.Plugins)+len(board.Servers) != 0 {
 		t.Fatalf("rankings: %d %s", rec.Code, rec.Body)
 	}
-	for _, route := range []string{"/api/plugins/like", "/api/groups/like", "/api/page"} {
+	for _, route := range []string{"/api/plugins/like", "/api/groups/like", "/api/library/share/like", "/api/page"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", route, strings.NewReader(`{"name":"example","source":"abcdef234567","on":true}`)))
+		h.ServeHTTP(rec, httptest.NewRequest("POST", route, strings.NewReader(`{"id":"abcdef234567","name":"example","source":"abcdef234567","on":true}`)))
 		if rec.Code < 400 {
 			t.Errorf("%s accepted a tracking event: %d %s", route, rec.Code, rec.Body)
 		}

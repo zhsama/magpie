@@ -20,7 +20,7 @@ import (
 func init() {
 	movers["zcode"] = &mover{
 		pkg:    "@magpie-community/opencode-zcode-auth",
-		min:    "0.1.76", // 0.1.76: ZCode 3.18's China sign-in (Z.ai China, 国内, zchat.z.ai, cli/init provider zai_cn) signs in, and serves the GLM Coding Plan, a team's seat too, of the BigModel account ZCode links to it by phone number, or the Start Plan without one; the ZCode app's sign-in on it reads the linked BigModel account's key (55ow on Discord); the reasons for earlier mins are in this line's git history
+		min:    "0.1.86", // 0.1.86: pass inputFormat video, audio, and pdf capabilities from ZCode's config so GLM-5.4 / GLM-5.3-Flash accept video input (plugins#2755); 0.1.85: a Start Plan suspended for misuse (405 code 3012 「你的start plan 因违规使用…」, Fallen Snow on Discord) holds that account off zcode.z.ai for 24h, kept across restarts, with its check-in, and holds this computer's other ZCode accounts off the Start Plan too; the reasons for earlier mins are in this line's git history
 		agents: []string{"zcode"},
 		out: func() ([]Moving, error) {
 			var out []Moving

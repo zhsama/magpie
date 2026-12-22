@@ -335,7 +335,7 @@ var retiredBuiltins = map[string]bool{
 	// Google bans accounts it sees on Code Assist through Antigravity's
 	// own client (the owner, 11-15): the built-in asks Google nothing, and
 	// its plugin serves the users who have it, withdrawn for anyone new
-	// (plugin.WithdrawnOf), who are pointed to Antigravity (local agy CLI)
+	// (plugin.WithdrawnOf), who are pointed to Antigravity (agy TUI)
 	"antigravity": true,
 }
 
@@ -566,6 +566,19 @@ func lockMoves() (func(), error) {
 // not magpie's.
 var errPluginOff = errors.New("turned off in Plugins")
 
+// errUpdateWaits is installPlugin's answer, for an update magpie makes by
+// itself (unasked), to a plugin installed below min while the plugins
+// answer requests: installing it restarts every plugin (plugin.UpdateWaits).
+var errUpdateWaits = errors.New("the update waits for the plugins to be quiet")
+
+// unaskedKey marks a context as an update no one asked for
+// (keepMovedCurrent), which waits while the plugins are in use.
+type unaskedKey struct{}
+
+func unasked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unaskedKey{}, true)
+}
+
 type heldPlugin string
 
 func (h heldPlugin) Error() string { return string(h) }
@@ -605,6 +618,11 @@ var (
 			// is, but min is a fix the subscription needs: raised to min,
 			// not to npm's newest
 			held = older && e.AutoUpdate == plugin.AutoUpdateOff
+			// installed, so it serves the subscription meanwhile: an
+			// update no one asked for waits while the plugins are in use
+			if ctx.Value(unaskedKey{}) != nil && plugin.UpdateWaits(pkg, min) {
+				return errUpdateWaits
+			}
 			break
 		}
 		if held {
@@ -716,6 +734,9 @@ func Adopt(ctx context.Context, id string) error {
 			// the plugin's sign-ins still, and the record says which
 			if m.State == MoveRemoved {
 				m.State, m.At, m.Installed = MovePlugin, at, !had
+				if m.Package == "" {
+					m.Package = mv.pkg
+				}
 				return
 			}
 			*m = Migration{State: MovePlugin, Package: mv.pkg, At: at, Installed: !had}
@@ -1137,6 +1158,9 @@ func HandOver(ctx context.Context, accounts bool) map[string]error {
 			if pluginReady(mv) {
 				out[id] = setMigration(id, func(m *Migration) {
 					m.State, m.At, m.Installed = MovePlugin, time.Now().UTC().Truncate(time.Second), false
+					if m.Package == "" {
+						m.Package = mv.pkg
+					}
 				})
 			}
 			continue
@@ -1187,16 +1211,21 @@ func pluginReady(mv *mover) bool {
 // pinned is left as it is. Turned off, nothing is said: the user chose
 // it, and it was said every hour (plugins#1886). Held below the version
 // its subscription needs, it is said once, until what is said changes.
+// An update while the plugins answer requests waits, as the hourly
+// look's do (plugin.UpdateWaits): it would restart every plugin.
 func keepMovedCurrent(ctx context.Context) {
 	for _, id := range OnPlugins() {
 		mv := movers[id]
 		if mv.min == "" {
 			continue
 		}
-		err := installPlugin(plugin.KeepWithdrawn(ctx), mv.pkg, mv.min)
+		err := installPlugin(unasked(plugin.KeepWithdrawn(ctx)), mv.pkg, mv.min)
 		switch {
+		case errors.Is(err, errUpdateWaits):
+			// said once by UpdateWaits; looked at again next hour
 		case err == nil, errors.Is(err, errPluginOff):
 			heldSaid.Delete(id)
+			plugin.UpdateGoes(mv.pkg)
 		case errors.As(err, new(heldPlugin)):
 			if was, ok := heldSaid.Swap(id, err.Error()); ok && was == err.Error() {
 				continue
@@ -1258,6 +1287,21 @@ func nextRetiringRun() time.Duration {
 	return next
 }
 
+// migrationPackage is the plugin package a migration record moved id onto:
+// m.Package when stored, else the mover's own package for records written
+// before Move saved Package (SKULLVEK on Discord: legacy qoder/workbuddy
+// entries had empty Package, so MovedOnto returned nothing, RemovePlugin
+// left them in MovePlugin, and keepMovedCurrent reinstalled the plugin).
+func migrationPackage(id string, m Migration) string {
+	if m.Package != "" {
+		return m.Package
+	}
+	if mv := movers[id]; mv != nil {
+		return mv.pkg
+	}
+	return ""
+}
+
 // MovedOnto are the built-ins moved onto the plugin named (its spec or
 // package name).
 func MovedOnto(name string) []string {
@@ -1268,7 +1312,7 @@ func MovedOnto(name string) []string {
 		}
 		pkg := plugin.PackageName(e.Spec)
 		for _, id := range OnPlugins() {
-			if m, _ := MigrationOf(id); m.Package == pkg && !slices.Contains(out, id) {
+			if m, _ := MigrationOf(id); migrationPackage(id, m) == pkg && !slices.Contains(out, id) {
 				out = append(out, id)
 			}
 		}
@@ -1317,6 +1361,9 @@ func RemovePlugin(ctx context.Context, name string) error {
 	for _, id := range moved {
 		if err := setMigration(id, func(m *Migration) {
 			m.State, m.At = MoveRemoved, time.Now().UTC().Truncate(time.Second)
+			if m.Package == "" && pkg != "" {
+				m.Package = pkg
+			}
 		}); err != nil {
 			return fmt.Errorf("%s is removed; %s still reads as on it: %w", name, id, err)
 		}

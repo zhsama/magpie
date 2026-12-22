@@ -1,9 +1,11 @@
 // The ticks under an agent's accounts that only a Claude, Codex or
 // Antigravity CLI editor shows: Only switch {agent}'s sign-in, agy's
-// Switch automatically under it (#1908), and Restart the Codex app.
+// Switch automatically under it (#1908), Restart the Codex app and
+// Continue the task after switching.
 // renderAccounts imports this when one of them applies, so it weighs
 // nothing on the core for everyone else; so does agy's switch with Only
-// switch off (switchEntry), for switchTurningOn.
+// switch off (switchEntry), for switchTurningOn, and any pick of another
+// account in the switch menu, for switchAccountTo.
 
 // switchTicks(a, p, several): the rows to put under a's account list.
 window.switchTicks = function (a, p, several) {
@@ -13,7 +15,7 @@ window.switchTicks = function (a, p, several) {
   // magpie, or a keyring magpie couldn't read, is said under them (#1762)
   if (agy && p.switchOnly && (a.agyPicked || a.agyUnread)) {
     const on = el("div", "agy-on", a.agyUnread ? t("magpie couldn't read which account agy is signed in to")
-      : t("agy and the Antigravity app are signed in to {user}, not {picked}: signed in outside magpie", { user: a.agyOn, picked: a.agyPicked }));
+      : t("agy and the Antigravity app are signed in to {user}, not {picked}: signed in outside magpie", { user: shownText(p, a.agyOn), picked: shownText(p, a.agyPicked) }));
     if (a.agyUnread) on.title = a.agyUnread;
     rows.push(on);
   }
@@ -33,8 +35,57 @@ window.switchTicks = function (a, p, several) {
     cb.onchange = () => accountAction("provider/restartapp", { id: p.id, restartApp: cb.checked }, t(cb.checked ? "magpie restarts the {agent} app when it switches accounts back" : "magpie leaves the {agent} app running when it switches accounts back", ag));
     rows.push(el("div", "restart-app", re));
   }
+  // a Codex task the used-up account stopped, gone on with once magpie has
+  // switched (AAAblwzw on X): the word sent is "Continue" in the user's
+  // language; off sends none (provider/codex_continue.go)
+  if (cx && several && p.switchOnly && p.autoSwitch !== false) {
+    const [go, cb] = tick(t("Continue the task after switching"), !!p.codexContinue);
+    cb.onchange = () => accountAction("provider/codexcontinue", { id: p.id, codexContinue: cb.checked ? t("Continue") : "" }, t("Saved"));
+    rows.push(el("div", "codex-continue", go));
+  }
+  if (cx && several && state.agents?.some((x) => x.id === "pi")) rows.push(piAutoSwitch(a, p));
   return rows;
 };
+
+// piAutoSwitch: rotates Pi's own ChatGPT login (~/.pi/agent/auth.json) across
+// eligible saved ChatGPT accounts when the one Pi uses runs low (ErEbus on
+// Discord). Empty pool means all enabled accounts not held by Codex.
+function piAutoSwitch(a, p) {
+  const box = el("div", "auto-switch pi-auto-switch"), head = el("label", "as-head"), on = !!p.piAutoSwitch;
+  const name = el("span", "as-name", t("Switch {agent}'s account automatically", { agent: "Pi" }));
+  const sw = libSwitch("use-credits", on, name.textContent);
+  head.title = t("When Pi's ChatGPT account runs low, magpie signs Pi in to the next eligible account with room (skipping the one Codex holds). Takes effect on Pi's next turn.");
+  head.append(name, sw);
+  box.append(head);
+  sw.onclick = () => { sw.disabled = true; accountAction("provider/piautoswitch", { id: p.id, piAutoSwitch: !on }, t("Saved")); };
+  if (on) {
+    box.append(el("div", "sign-in-moves", head.title));
+    const pool = Array.isArray(p.piPool) ? p.piPool : [];
+    const has = (u) => pool.some((x) => x.toLowerCase() === u.toLowerCase());
+    const row = el("div", "as-keep pi-pool"), chips = el("div", "chips");
+    row.append(el("span", "", t("Pi candidate pool")));
+    const allBtn = Object.assign(el("button", "chip" + (pool.length ? "" : " on"), t("All available")), { type: "button" });
+    allBtn.setAttribute("aria-pressed", String(!pool.length));
+    allBtn.onclick = () => { if (pool.length) accountAction("provider/pipool", { id: p.id, piPool: [] }, t("Saved")); };
+    chips.append(allBtn);
+    for (const l of (a.logins || [])) {
+      if (l.lapsed || l.accessOnly) continue;
+      const picked = has(l.user);
+      const b = Object.assign(el("button", "chip" + (picked ? " on" : ""), shownText(p, l.user)), { type: "button" });
+      b.dataset.user = l.user;
+      b.setAttribute("aria-pressed", String(picked));
+      b.onclick = () => {
+        const next = picked ? pool.filter((x) => x.toLowerCase() !== l.user.toLowerCase()) : [...pool, l.user];
+        accountAction("provider/pipool", { id: p.id, piPool: next }, t("Saved"));
+      };
+      chips.append(b);
+    }
+    row.append(chips);
+    box.append(row);
+  }
+  return box;
+}
+
 
 // agyAutoSwitch: off by default, so agy stays on the account the user
 // picked. On, when that account runs low, magpie signs agy in to the
@@ -56,7 +107,7 @@ function agyAutoSwitch(p) {
   if (w?.picked) box.append(el("div", "as-wait", agyPickSaid(w)));
   else if (w) box.append(el("div", "as-wait", t(w.app || w.pids?.length
     ? "{from} has used its allowance. magpie signs agy in to {to} once agy and the Antigravity app have quit"
-    : "{from} has used its allowance. magpie signs agy in to {to} when the Antigravity CLI plugin's agy has ended, within ten minutes", w)));
+    : "{from} has used its allowance. magpie signs agy in to {to} when the Antigravity CLI plugin's agy has ended, within ten minutes", { ...w, from: shownText(p, w.from), to: shownText(p, w.to) })));
   sw.onclick = () => { sw.disabled = true; accountAction("provider/autoswitch", { id: p.id, autoSwitch: !on }, t("Saved")); };
   return box;
 }
@@ -66,7 +117,7 @@ function agyAutoSwitch(p) {
 // quit and opened again, or what it waits for (provider.AgyPick, and
 // provider.AgyWait's picked one)
 window.agyPickSaid = function (k) {
-  const v = { user: k.to, pids: (k.pids || []).join(", "), plugin: (k.plugin || []).join(", ") };
+  const v = { user: agentShown("agy-cli", k.to), pids: (k.pids || []).join(", "), plugin: (k.plugin || []).join(", ") };
   if (k.restarted) return t(k.reopened
     ? "agy is now signed in as {user}. The Antigravity app was idle, so magpie quit it and opened it again on this account"
     : "agy is now signed in as {user}. magpie quit the Antigravity app, which was idle, but it didn't open again: open it yourself", v);
@@ -85,4 +136,14 @@ window.switchTurningOn = async function (a, p, user, ag) {
   if (!await accountAction("provider/switchonly", { id: p.id, switchOnly: true }, "")) return;
   const on = switchable(a);
   if (on?.switchOnly) switchAccountTo(a, on, user);
+};
+
+// switchAccountTo signs a in to user, p's account: a pick in the switch
+// menu (app.js's switchEntry) or agy's once Only switch is on
+window.switchAccountTo = async function (a, p, user) {
+  const said = t("{agent} is now signed in as {user}. New {agent} sessions use this account; one already open keeps its account until it is started again.", { agent: a.name, user: shownText(p, user) });
+  // kept signed in to one of the user's choosing (#524): that choice moves
+  if (!await (keptLogin(p) ? accountAction("provider/keeplogin", { id: p.id, keepLogin: true, keepLoginAs: user }, said) : accountAction("login/switch", { agent: switchesVia(a), user }, said))) return;
+  accountSwitched = { agent: a.id, user, at: performance.now() };
+  renderAgents();
 };

@@ -254,18 +254,22 @@ func (l *Library) strayPiBack() {
 // would put a project read in another shape (Project.UnmarshalJSON) in
 // magpie's own, unless a copy is there already. A copy that can't be made
 // stops the write: the file stays as it was.
-func (l *Library) reshapedCopy() error {
+func (l *Library) hasReshaped() bool {
 	// a worktree's record is read the same way as its project's
-	if !slices.ContainsFunc(l.Projects, func(p *Project) bool {
+	return slices.ContainsFunc(l.Projects, func(p *Project) bool {
 		return p.reshaped || slices.ContainsFunc(p.Trees, func(t *Project) bool { return t.reshaped })
-	}) {
+	})
+}
+
+func (l *Library) reshapedCopy() error {
+	if !l.hasReshaped() {
 		return nil
 	}
-	to := path() + ".before-reshape"
+	to := l.file() + ".before-reshape"
 	if _, err := os.Stat(to); err == nil {
 		return nil
 	}
-	b, err := os.ReadFile(path())
+	b, err := os.ReadFile(l.file())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil

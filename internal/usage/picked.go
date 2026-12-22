@@ -1,6 +1,9 @@
 package usage
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 // A router model asks the vendor to pick the model: Fireworks Nexus's
 // auto, OpenRouter's openrouter/auto, Copilot's and Cursor's auto, another
@@ -28,7 +31,50 @@ const pickedArrow = " → "
 // its own name and answered under it, dated or not, included.
 func Picked(sent, served string) string {
 	sent, served = strings.TrimSpace(sent), strings.TrimSpace(served)
-	if sent == "" || served == "" || SameSpelled(sent, served) {
+	if sent == "" || served == "" || sent == served {
+		// a model answered under the name it was asked by: SameSpelled,
+		// or a group or name with no bare model, which picks none either
+		return ""
+	}
+	// it is asked of every row a page's cells count, with a handful of
+	// pairs in a whole ledger, and bareModel's patterns took a quarter of
+	// a search's first pairing of 300k rows
+	k := [2]string{sent, served}
+	pickedMemo.RLock()
+	p, ok := pickedMemo.m[k]
+	pickedMemo.RUnlock()
+	if ok {
+		return p
+	}
+	p = picked(sent, served)
+	pickedMemo.Lock()
+	if len(pickedMemo.m) >= pickedMemoSize || pickedMemo.m == nil {
+		pickedMemo.m = make(map[[2]string]string, 64)
+	}
+	// the strings are kept past the row they came from: copies, so a
+	// chunk's rows are not held by the memo
+	pickedMemo.m[[2]string{strings.Clone(sent), strings.Clone(served)}] = strings.Clone(p)
+	pickedMemo.Unlock()
+	return p
+}
+
+// pickedMemo is Picked's answers by the pair asked, emptied when it holds
+// pickedMemoSize, so a ledger of many names costs no more than before.
+var pickedMemo struct {
+	sync.RWMutex
+	m map[[2]string]string
+}
+
+const pickedMemoSize = 4096
+
+// pickedWorking, when set, is called each time Picked works a pair out.
+var pickedWorking func()
+
+func picked(sent, served string) string {
+	if pickedWorking != nil {
+		pickedWorking()
+	}
+	if SameSpelled(sent, served) {
 		return ""
 	}
 	if !routerNames[bareModel(sent)] && !remoteGroup(sent) {
@@ -40,23 +86,29 @@ func Picked(sent, served string) string {
 	return served
 }
 
-// pickedKey is a Models group's key and model for a call of model at
-// prov that answered as served, model given as the summary counts it
-// (UsageAlias'd): "prov/model" and model for a model asked by its own
-// name, "prov/router → picked" and the picked one for a router's call,
-// alias applied to both.
-func pickedKey(prov, model, served string, alias func(string) string) (key, shown string) {
-	asked := model
+// usageModelKey is the case-normalized aggregation key for model after
+// applying any explicit usage alias (#10290). Call pricing still runs on
+// the record's verbatim Model before this key is built.
+func usageModelKey(model string, alias func(string) string) string {
 	if alias != nil {
 		model = alias(model)
 	}
+	return strings.ToLower(model)
+}
+
+// pickedKey is a Models group's key and model for a call of model at
+// prov that answered as served, model given as the summary counts it
+// (UsageAlias'd and case-folded): "prov/model" and model for a model asked
+// by its own name, "prov/router → picked" and the picked one for a router's
+// call, alias and case folding applied to both.
+func pickedKey(prov, model, served string, alias func(string) string) (key, shown string) {
+	asked := model
+	model = usageModelKey(model, alias)
 	p := Picked(asked, served)
 	if p == "" {
 		return prov + "/" + model, model
 	}
-	if alias != nil {
-		p = alias(p)
-	}
+	p = usageModelKey(p, alias)
 	return prov + "/" + model + pickedArrow + p, p
 }
 

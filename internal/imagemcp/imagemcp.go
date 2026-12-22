@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
@@ -138,6 +139,9 @@ type server struct {
 	jobs     map[string]*job
 	nextJob  int
 	running  sync.WaitGroup
+	// wd is the folder it was started in, where an agent's image goes
+	// when the agent names no folder ("" for the process's)
+	wd string
 }
 
 // caller is who a tool call is made for: the agent that started this
@@ -198,8 +202,15 @@ func (s *server) startAs(id, tool string, run func(*job) (string, error)) (*job,
 	s.running.Add(1)
 	go func() {
 		defer s.running.Done()
+		defer close(j.done)
+		// a fault in one drawing ends that drawing, not the server, nor
+		// the app it may run in (Serve)
+		defer func() {
+			if p := recover(); p != nil {
+				j.text, j.err = "", fmt.Errorf("magpie: %v", p)
+			}
+		}()
 		j.text, j.err = run(j)
-		close(j.done)
 	}()
 	return j, true
 }
@@ -268,12 +279,20 @@ func Run(args []string) error {
 		}
 		wsl = w
 	}
+	wd, _ := os.Getwd()
+	return Serve(os.Stdin, os.Stdout, wd)
+}
+
+// Serve is `magpie mcp image` without options on in and out, as if
+// started in wd, until in ends: what magpie's own MCP router runs in its
+// own process (library's dialStdio).
+func Serve(in io.Reader, out io.Writer, wd string) error {
 	base := strings.TrimRight(os.Getenv("MAGPIE_GATEWAY"), "/")
 	if base == "" {
 		base = gateway.URL()
 	}
-	s := &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(os.Stdout), agent: gateway.DrawAgent, pending: map[string]chan rpc{}}
-	err := s.serve(os.Stdin)
+	s := &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(out), agent: gateway.DrawAgent, pending: map[string]chan rpc{}, wd: wd}
+	err := s.serve(in)
 	// what is still being made is saved, though the agent has gone
 	done := make(chan struct{})
 	go func() { s.running.Wait(); close(done) }()
@@ -323,6 +342,13 @@ func (s *server) serve(r io.Reader) error {
 }
 
 func (s *server) handle(req rpc) {
+	// a fault in one call answers that call, and ends neither the server
+	// nor the app it may run in (Serve)
+	defer func() {
+		if p := recover(); p != nil {
+			s.send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32603, "message": fmt.Sprintf("magpie: %v", p)}})
+		}
+	}()
 	var result any
 	var rpcErr any
 	began := time.Now()
@@ -469,6 +495,7 @@ func (s *server) report(c gateway.MCPCalled) {
 	s.running.Add(1)
 	go func() {
 		defer s.running.Done()
+		defer func() { recover() }()
 		s.ask(gateway.MCPCalledMethod, c)
 	}()
 }
@@ -537,7 +564,7 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string, 
 	body, _ := json.Marshal(req)
 	r, _ := http.NewRequest(http.MethodPost, s.gateway+endpoint, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", "Bearer "+gateway.Token)
+	r.Header.Set("Authorization", "Bearer "+agent.ClientKeyAt(s.gateway))
 	r.Header.Set("User-Agent", c.agent)
 	res, err := s.client.Do(r)
 	if err != nil {
@@ -654,7 +681,9 @@ func (s *server) project(c caller) string {
 	}
 	var dir string
 	if !c.hub {
-		dir, _ = os.Getwd()
+		if dir = s.wd; dir == "" {
+			dir, _ = os.Getwd()
+		}
 	}
 	if wsl != nil && wsl.home != "" {
 		if d := wsl.shown(dir); d == "" || d == "/" || strings.TrimSuffix(d, "/") == strings.TrimSuffix(wsl.home, "/") {
@@ -904,7 +933,7 @@ func (s *server) callHeaders(c caller, method, path string, body []byte) ([]byte
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
 	}
-	r.Header.Set("Authorization", "Bearer "+gateway.Token)
+	r.Header.Set("Authorization", "Bearer "+agent.ClientKeyAt(s.gateway))
 	r.Header.Set("User-Agent", c.agent)
 	res, err := s.client.Do(r)
 	if err != nil {
@@ -1111,7 +1140,7 @@ func (s *server) ask(method string, params any) (json.RawMessage, int, error) {
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.gateway+gateway.ImageMCPPath, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Accept", "application/json, text/event-stream")
-	r.Header.Set("Authorization", "Bearer "+gateway.Token)
+	r.Header.Set("Authorization", "Bearer "+agent.ClientKeyAt(s.gateway))
 	s.mu.Lock()
 	r.Header.Set("User-Agent", s.agent)
 	s.mu.Unlock()

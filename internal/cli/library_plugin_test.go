@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/library"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -258,6 +259,11 @@ func TestLibraryPluginChangeCmd(t *testing.T) {
 	if b := plugin(); b == nil || b.Version != "1.1.0" || !slices.Equal(b.Agents, []string{"claude"}) {
 		t.Errorf("after update: %+v", b)
 	}
+	// updated again with nothing new at its source: said so
+	// (jxqdeyouxiang on X)
+	if out := must("update", "kit"); !strings.Contains(out, "kit already up to date") {
+		t.Errorf("update with nothing new:\n%s", out)
+	}
 
 	must("off", "kit")
 	if _, err := os.Stat(given); !os.IsNotExist(err) {
@@ -289,5 +295,36 @@ func TestLibraryPluginChangeCmd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(kit, "skills/tdd/SKILL.md")); err != nil {
 		t.Errorf("rm touched the source folder: %v", err)
+	}
+}
+
+// `magpie library plugin install` with no agents named gives the plugin to
+// the agents the Library's page shows, and the page hides GitHub Copilot
+// read only through VS Code and Copilot (JetBrains) once both are hidden
+// (#10798, LisonFan), and TRAE CN with trae-local hidden (covers): so does
+// the command. One of the apps still shown keeps it.
+func TestShownLibraryAgentsHideAsThePage(t *testing.T) {
+	projectSandbox(t)
+	v := &library.View{Agents: []library.AgentView{
+		{ID: "claude"},
+		{ID: "copilot", SharedBy: []string{"vscode", "copilot-jetbrains"}},
+		{ID: "trae-cn", Covers: []string{"trae-local"}},
+		{ID: "old", Gone: true},
+	}}
+	for _, c := range []struct {
+		hidden []string
+		want   []string
+	}{
+		{nil, []string{"claude", "copilot", "trae-cn"}},
+		{[]string{"vscode"}, []string{"claude", "copilot", "trae-cn"}},
+		{[]string{"vscode", "copilot-jetbrains"}, []string{"claude", "trae-cn"}},
+		{[]string{"copilot", "trae-local"}, []string{"claude"}},
+	} {
+		if err := settings.Save(settings.Settings{AgentsHidden: c.hidden}); err != nil {
+			t.Fatal(err)
+		}
+		if got := shownLibraryAgents(v); !slices.Equal(got, c.want) {
+			t.Errorf("hidden %v: %v, want %v", c.hidden, got, c.want)
+		}
 	}
 }

@@ -55,13 +55,20 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 	var errs []error
 	for _, i := range searchKeyOrder(inOrder, ids, time.Now()) {
 		q := cs[i].p
-		ctx, _ := withSearchWire(q.Via(ctx), "")
-		ctx, cancel := context.WithTimeout(ctx, searchTimeout/4)
-		start := time.Now()
-		pages, err := s.askPluginSearchAs(ctx, v, q, query)
-		cancel()
-		rec := usage.Record{Requested: a.Name(), ProviderKeyID: searchKeyID(a.Vendor, ids[i]), ProviderKeyName: q.Account.User}
-		s.logSearch(ctx, rec, query, start, len(pages), err)
+		var pages []foundPage
+		var err error
+		for attempt := 0; ; attempt++ {
+			c, _ := withSearchWire(q.Via(ctx), "")
+			c, cancel := context.WithTimeout(c, searchTimeout/4)
+			start := time.Now()
+			pages, err = s.askPluginSearchAs(c, v, q, query)
+			cancel()
+			rec := usage.Record{Requested: a.Name(), ProviderKeyID: searchKeyID(a.Vendor, ids[i]), ProviderKeyName: q.Account.User}
+			s.logSearch(c, rec, query, start, len(pages), err)
+			if err == nil || attempt >= searchTransientRetries || !searchTransient(ctx, err) || !waitSearchRetry(ctx, attempt) {
+				break
+			}
+		}
 		if err == nil {
 			wakeSearchKey(a.Vendor, ids[i])
 			return pages, nil
@@ -73,7 +80,7 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 			restSearchKey(a.Vendor, ids[i], d, why, time.Now())
 		}
 		if len(cs) > 1 {
-			err = fmt.Errorf("account %s: %w", q.Account.User, err)
+			err = fmt.Errorf("account %s: %w", q.AccountShown(q.Account.User), err)
 		}
 		errs = append(errs, err)
 		// signed out since it was listed: the next account may still be in
@@ -104,12 +111,15 @@ func searchAccounts(p provider.Provider) []candidate {
 func (s *Server) askPluginSearchAs(ctx context.Context, v provider.SearchVendor, p provider.Provider, query string) ([]foundPage, error) {
 	n := searchCount(ctx)
 	got, err := runPluginSearchAs(ctx, v.Plugin, v.PluginID, query, n, p.PluginAccountKey())
-	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), got, err)
+	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), map[string]any{"results": got}, err)
 	if err != nil {
 		var r plugin.SearchRefused
 		if errors.As(err, &r) {
 			if keyRefusal(r.Status) {
 				return nil, searchRefused{r.Status, r.Msg, r.RetryAfter}
+			}
+			if r.Status > 0 {
+				return nil, searchFailed{r.Status, r.Msg}
 			}
 			return nil, errors.New(r.Msg)
 		}

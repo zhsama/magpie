@@ -1,7 +1,7 @@
 // Keep destinations for historical /go links even after a sponsorship ends.
 export const SPONSORS = [
   { id: "yylx", home: "https://app.yylx.io/register" },
-  { id: "apinebula", home: "https://apinebula.ai", readme: "https://apinebula.ai" },
+  { id: "apinebula", home: "https://apinebula.cc", readme: "https://apinebula.ai" },
   { id: "zerotoken", readme: "https://zzq.si" },
   { id: "kimi", readme: "https://www.kimi.ai/code" },
   { id: "kimi-cn", readme: "https://www.kimi.com/code" },
@@ -13,4 +13,5 @@ export const SPONSORS = [
   { id: "modelgo", home: "https://modelgo.ai", readme: "https://modelgo.ai" },
   { id: "x6ai", readme: "https://console.x6.ai/register" },
   { id: "ccodes", home: "https://www.ccodes.dev", readme: "https://www.ccodes.dev" },
+  { id: "packyapi", readme: "https://www.packyapi.net" },
 ];

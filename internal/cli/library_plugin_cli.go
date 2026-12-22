@@ -110,7 +110,7 @@ func libraryPluginCmd(rest []string) error {
 		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
 	}
 	for _, p := range res.Problems {
-		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
+		printProblem(p)
 	}
 	fmt.Println(muted.Render("  magpie library project plugin on <dir> " + res.Installed[0] + "  gives it to a project"))
 	return nil
@@ -162,7 +162,10 @@ func libraryPluginChange(cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if cmd == "update" {
+	if cmd == "update" && slices.Contains(res.Current, name) {
+		// fetched again with the files it had
+		done = "already up to date"
+	} else if cmd == "update" {
 		if v, err = library.Read(res.Problems); err == nil {
 			for _, b := range v.Plugins {
 				if b.Name == name && b.Version != "" {
@@ -176,7 +179,7 @@ func libraryPluginChange(cmd string, args []string) error {
 		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
 	}
 	for _, p := range res.Problems {
-		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
+		printProblem(p)
 	}
 	return nil
 }
@@ -203,12 +206,13 @@ func pluginSource(s string) string {
 }
 
 // shownLibraryAgents is who the page's Install gives a plugin to unless
-// changed: every agent the Library shows (not gone, not unseen, not hidden).
+// changed: every agent the Library shows (not gone, not unseen, not hidden,
+// with the agent it covers or every app it is here for, #10798).
 func shownLibraryAgents(v *library.View) []string {
 	hidden := settings.Load().AgentsHidden
 	out := []string{}
 	for _, a := range v.Agents {
-		if !a.Gone && !a.Unseen && !slices.Contains(hidden, a.ID) {
+		if !a.Gone && !a.Unseen && !a.HiddenIn(hidden) {
 			out = append(out, a.ID)
 		}
 	}
